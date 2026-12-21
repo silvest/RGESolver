@@ -50,6 +50,14 @@ After the installation, the example program `ExampleEvolution.cpp` (available in
  g++ -o app ExampleEvolution.cpp `rgesolver-config --cflags` `rgesolver-config --libs`
  ```
 
+### SMEFT evolution matrices
+
+`EvolveSMEFTOnly` stores its matrices in the working directory. With the corrected
+unbarred Wolfenstein parameters, the first MFP run for each scale pair builds
+`evolution_matrix_<muI>_<muF>_MFP_v2.dat`. The solver ignores existing
+`_MFP.dat` files and leaves them in place. UP and DOWN keep their existing files.
+As before, use separate working directories for different fixed SM inputs.
+
 ## Uninstall
 
 The user can uninstall the library typing in a terminal session in the `build` directory:

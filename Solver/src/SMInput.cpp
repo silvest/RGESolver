@@ -793,6 +793,7 @@ void RGESolver::SetSMDefaultInput()
     //By default, Yukawas are aligned with CKM input
     //in up basis
     FromMassesToYukawas("UP");
+    basisAtLambda = "UP";
 
     InputScale_SM = v / sqrt(2.);
    

@@ -833,7 +833,8 @@ private:
     /** @brief 1D array for caching the x */
     double xcache[NX]={};
     double muIcache,muFcache;
-    bool cache = false;
+    enum class CachedBasis : unsigned char { Empty, Up, Down, MFP };
+    CachedBasis cachedBasis = CachedBasis::Empty;
 
     /// @}
 
