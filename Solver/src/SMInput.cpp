@@ -62,12 +62,10 @@ void RGESolver::ExtractParametersFromCKM()
 
 void RGESolver::ExtractWolfensteinParametersFromCKM(double & CKMlambda, double & CKMA, double & CKMRho, double & CKMEta)
 {
-    // Wolfenstein to all orders
     CKMlambda = s12;
-    CKMA = s23 / CKMlambda / CKMlambda;
-    gslpp::complex Rb = CKM(0, 0) * CKM(0, 2).conjugate() / (CKM(1, 0) * CKM(1, 2).conjugate());
-    CKMRho = -Rb.real();
-    CKMEta = -Rb.imag();
+    CKMA      = s23 / (s12 * s12);
+    CKMRho    = s13 * cos(CKM_delta) / (s12 * s23);   // s13 e^{-i delta} = A lambda^3 (rho - i eta)
+    CKMEta    = s13 * sin(CKM_delta) / (s12 * s23);
 }
 
 void RGESolver::FromMassesToYukawas(std::string basis)
@@ -795,6 +793,7 @@ void RGESolver::SetSMDefaultInput()
     //By default, Yukawas are aligned with CKM input
     //in up basis
     FromMassesToYukawas("UP");
+    basisAtLambda = "UP";
 
     InputScale_SM = v / sqrt(2.);
    

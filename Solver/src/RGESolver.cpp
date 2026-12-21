@@ -1145,16 +1145,18 @@ void RGESolver::EvolveSMEFTOnly(double muI, double muF)
   {
   // Cached evolution
   Init();
-  // Check if the evolution is already in the cache
-  if (!cache || muIcache != muI || muFcache != muF)
+  // Reset() can be followed by a new choice of basis at the same scales.
+  const auto basis = basisAtLambda == "UP" ? CachedBasis::Up
+                   : basisAtLambda == "DOWN" ? CachedBasis::Down
+                   : basisAtLambda == "MFP" ? CachedBasis::MFP : CachedBasis::Empty;
+  if (cachedBasis == CachedBasis::Empty || cachedBasis != basis || muIcache != muI || muFcache != muF)
   {
-    //std::cout << "Evolution not in the cache" << std::endl;
-    // Evolution is not in the cache
+    cachedBasis = CachedBasis::Empty;
     SMEFTevcache.assign(NX * (NX-59),0.);
-    // check if a file with the evolution matrix exists
-    std::string filename = "evolution_matrix_" + std::to_string(muI) + "_" + std::to_string(muF) + "_" + basisAtLambda + ".dat";
-//    FILE *pFile;
-//    pFile = fopen(filename.c_str(), "rb");
+    // Legacy MFP matrices used barred rho and eta. UP and DOWN are unchanged.
+    const std::string cacheTag = basis == CachedBasis::MFP ? "MFP_v2" : basisAtLambda;
+    const std::string filename = "evolution_matrix_" + std::to_string(muI) + "_"
+                               + std::to_string(muF) + "_" + cacheTag + ".dat";
     std::ifstream is(filename, std::ios::binary);
     if (is.is_open())
     {
@@ -1163,18 +1165,12 @@ void RGESolver::EvolveSMEFTOnly(double muI, double muF)
       boost::archive::binary_iarchive ia(is);
       ia >> SMEFTevcache;
       is.close();
-      muIcache = muI;
-      muFcache = muF;
-      cache = true;
     }
     else
     {
       //std::cout << "File " << filename << " does not exist, compute evolution matrix" << std::endl;
       // File does not exist, we need to compute it
       //std::cout << "Computing evolution matrix for " << muI << " -> " << muF << std::endl;
-      cache = true;
-      muIcache = muI;
-      muFcache = muF;
       double SMcache[59]={0.};
       // Save into xcache the initial conditions
       for (int i = 0; i < NX; i++)
@@ -1247,6 +1243,9 @@ void RGESolver::EvolveSMEFTOnly(double muI, double muF)
       // Restore the SMEFT contributions to the evolution of the SM couplings
       SMEFTinSMbeta = true;
     }
+    muIcache = muI;
+    muFcache = muF;
+    cachedBasis = basis;
   }
   // Perform the evolution using the cache
   // Save into xcache the initial conditions for the SM parameters
