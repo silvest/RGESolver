@@ -1467,7 +1467,7 @@ int RGESolver::func(double logmu, const double y[], double f[], void* params) {
                         - 3. * ((4. * g3 * cF3 * WC1(CuGR, r, t) + g2 * WC1(CuWR, r, t)
                         +(3. * Yu + Yd) * g1 * WC1(CuBR, r, t)) * guR[t][s]
                         -(4. * g3 * cF3 * WC1(CuGI, r, t) + g2 * WC1(CuWI, r, t)
-                        +(3. * Yu + Yd) * WC1(CuBI, r, t)) * guI[t][s])
+                        +(3. * Yu + Yd) * g1 * WC1(CuBI, r, t)) * guI[t][s])
                         - 3. * (yudyuR[r][t]*(4. * cF3 * g3 * WC1(CuGR, t, s)
                         - g2 * WC1(CuWR, t, s) + 2. * (Yq + Yu) * g1 * WC1(CuBR, t, s))
                         - yudyuI[r][t]*(4. * cF3 * g3 * WC1(CuGI, t, s)
@@ -1506,7 +1506,7 @@ int RGESolver::func(double logmu, const double y[], double f[], void* params) {
                         - 12. * g2 * (yddydI[r][t] * WC1(CuWR, t, s) + yddydR[r][t] * WC1(CuWI, t, s))
                         - 6. * g2 * (WC1(CdWR, r, t) * ydyudI[t][s] + WC1(CdWI, r, t) * ydyudR[t][s])
                         - 3. * ((4. * g3 * cF3 * WC1(CuGR, r, t) + g2 * WC1(CuWR, r, t)
-                        +(3. * Yu + Yd) * WC1(CuBR, r, t)) * guI[t][s]
+                        +(3. * Yu + Yd) * g1 * WC1(CuBR, r, t)) * guI[t][s]
                         +(4. * g3 * cF3 * WC1(CuGI, r, t) + g2 * WC1(CuWI, r, t)
                         +(3. * Yu + Yd) * g1 * WC1(CuBI, r, t)) * guR[t][s])
                         - 3. * (yudyuI[r][t]*(4. * cF3 * g3 * WC1(CuGR, t, s)
@@ -2811,7 +2811,7 @@ int RGESolver::func(double logmu, const double y[], double f[], void* params) {
                 f[c] = yuyddR[p][r]*(2. * CHBOX - CHD) + 2. * gammaH * WC1(CHudR, p, r);
                 for (t = 0; t < NG; t ++) {
                     f[c] += - 2. * (yuyddR[p][t] * WC2R(CHdR, t, r) - yuyddI[p][t] * WC2I(CHdI, t, r))
-                            + 2. * (WC2R(CHuR, p, t) * yuyddR[r][t] - WC2I(CHuI, p, t) * yuyddI[r][t])
+                            + 2. * (WC2R(CHuR, p, t) * yuyddR[t][r] - WC2I(CHuI, p, t) * yuyddI[t][r])
                             + 3. * (guR[p][t] * WC1(CHudR, t, r) - guI[p][t] * WC1(CHudI, t, r))
                             + 3. * (WC1(CHudR, p, t) * gdR[t][r] - WC1(CHudI, p, t) * gdI[t][r])
                             ;
@@ -2831,7 +2831,7 @@ int RGESolver::func(double logmu, const double y[], double f[], void* params) {
                 f[c + DF] = yuyddI[p][r]*(2. * CHBOX - CHD) + 2. * gammaH * WC1(CHudI, p, r);
                 for (t = 0; t < NG; t ++) {
                     f[c + DF] += - 2. * (yuyddI[p][t] * WC2R(CHdR, t, r) + yuyddR[p][t] * WC2I(CHdI, t, r))
-                            + 2. * (WC2R(CHuR, p, t) * yuyddI[r][t] + WC2I(CHuI, p, t) * yuyddR[r][t])
+                            + 2. * (WC2R(CHuR, p, t) * yuyddI[t][r] + WC2I(CHuI, p, t) * yuyddR[t][r])
                             + 3. * (guI[p][t] * WC1(CHudR, t, r) + guR[p][t] * WC1(CHudI, t, r))
                             + 3. * (WC1(CHudR, p, t) * gdI[t][r] + WC1(CHudI, p, t) * gdR[t][r])
                             ;
@@ -3088,7 +3088,7 @@ int RGESolver::func(double logmu, const double y[], double f[], void* params) {
                         - 0.5 * ((yudagR[p][v] * yuR[w][r] - yudagI[p][v] * yuI[w][r]) * WC7R(Cqu1R, s, t, v, w)
                         -(yudagI[p][v] * yuR[w][r] + yudagR[p][v] * yuI[w][r]) * WC7I(Cqu1I, s, t, v, w))
                         - 0.5 * ((yddagR[p][v] * ydR[w][r] - yddagI[p][v] * ydI[w][r]) * WC7R(Cqd1R, s, t, v, w)
-                        -(yddagI[s][v] * ydR[w][r] + yddagR[s][v] * ydI[w][r]) * WC7I(Cqd1I, s, t, v, w))
+                        -(yddagI[p][v] * ydR[w][r] + yddagR[p][v] * ydI[w][r]) * WC7I(Cqd1I, s, t, v, w))
                         - 0.5 * ((yudagR[s][v] * yuR[w][t] - yudagI[s][v] * yuI[w][t]) * WC7R(Cqu1R, p, r, v, w)
                         -(yudagI[s][v] * yuR[w][t] + yudagR[s][v] * yuI[w][t]) * WC7I(Cqu1I, p, r, v, w))
                         - 0.5 * ((yddagR[s][v] * ydR[w][t] - yddagI[s][v] * ydI[w][t]) * WC7R(Cqd1R, p, r, v, w)
@@ -3218,7 +3218,7 @@ int RGESolver::func(double logmu, const double y[], double f[], void* params) {
                         - 0.5 * ((yudagR[p][v] * yuR[w][r] - yudagI[p][v] * yuI[w][r]) * WC7I(Cqu1I, s, t, v, w)
                         +(yudagI[p][v] * yuR[w][r] + yudagR[p][v] * yuI[w][r]) * WC7R(Cqu1R, s, t, v, w))
                         - 0.5 * ((yddagR[p][v] * ydR[w][r] - yddagI[p][v] * ydI[w][r]) * WC7I(Cqd1I, s, t, v, w)
-                        +(yddagI[s][v] * ydR[w][r] + yddagR[s][v] * ydI[w][r]) * WC7R(Cqd1R, s, t, v, w))
+                        +(yddagI[p][v] * ydR[w][r] + yddagR[p][v] * ydI[w][r]) * WC7R(Cqd1R, s, t, v, w))
                         - 0.5 * ((yudagR[s][v] * yuR[w][t] - yudagI[s][v] * yuI[w][t]) * WC7I(Cqu1I, p, r, v, w)
                         +(yudagI[s][v] * yuR[w][t] + yudagR[s][v] * yuI[w][t]) * WC7R(Cqu1R, p, r, v, w))
                         - 0.5 * ((yddagR[s][v] * ydR[w][t] - yddagI[s][v] * ydI[w][t]) * WC7I(Cqd1I, p, r, v, w)
@@ -3529,8 +3529,8 @@ int RGESolver::func(double logmu, const double y[], double f[], void* params) {
                         -(yddagI[s][v] * ydR[w][t] + yddagR[s][v] * ydI[w][t]) * WC7I(CldI, p, r, v, w)
                         )
                         -(
-                        + (yeR[p][v] * yeR[w][r] - yeI[p][v] * yeI[w][r]) * WC7R(CqeR, s, t, v, w)
-                        -(yeI[p][v] * yeR[w][r] + yeR[p][v] * yeI[w][r]) * WC7I(CqeI, s, t, v, w)
+                        + (yedagR[p][v] * yeR[w][r] - yedagI[p][v] * yeI[w][r]) * WC7R(CqeR, s, t, v, w)
+                        -(yedagI[p][v] * yeR[w][r] + yedagR[p][v] * yeI[w][r]) * WC7I(CqeI, s, t, v, w)
                         )
                         + 0.25 * (
                         + (yddagR[s][w] * yeR[v][r] - yddagI[s][w] * yeI[v][r]) * WC5(CledqR, p, v, w, t)
@@ -3621,8 +3621,8 @@ int RGESolver::func(double logmu, const double y[], double f[], void* params) {
                         +(yddagI[s][v] * ydR[w][t] + yddagR[s][v] * ydI[w][t]) * WC7R(CldR, p, r, v, w)
                         )
                         -(
-                        + (yeR[p][v] * yeR[w][r] - yeI[p][v] * yeI[w][r]) * WC7I(CqeI, s, t, v, w)
-                        +(yeI[p][v] * yeR[w][r] + yeR[p][v] * yeI[w][r]) * WC7R(CqeR, s, t, v, w)
+                        + (yedagR[p][v] * yeR[w][r] - yedagI[p][v] * yeI[w][r]) * WC7I(CqeI, s, t, v, w)
+                        +(yedagI[p][v] * yeR[w][r] + yedagR[p][v] * yeI[w][r]) * WC7R(CqeR, s, t, v, w)
                         )
                         + 0.25 * (
                         + (yddagR[s][w] * yeR[v][r] - yddagI[s][w] * yeI[v][r]) * WC5(CledqI, p, v, w, t)
@@ -3791,10 +3791,12 @@ int RGESolver::func(double logmu, const double y[], double f[], void* params) {
     //----------------------RGE SMEFT class 8_RRRR----------------------
     //CeeR
     for (d = 0; d < DWC8R; d ++) {
+        double fierz = 0.;
+        for (int sw = 0; sw < 2; sw ++) {
         p = WC8R_indices[d][0];
-        r = WC8R_indices[d][1];
+        r = WC8R_indices[d][sw ? 3 : 1];
         s = WC8R_indices[d][2];
-        t = WC8R_indices[d][3];
+        t = WC8R_indices[d][sw ? 1 : 3];
         f[c] = (geR[p][r] * WC2R(CHeR, s, t) - geI[p][r] * WC2I(CHeI, s, t))
                 +(geR[s][t] * WC2R(CHeR, p, r) - geI[s][t] * WC2I(CHeI, p, r)) //RGE 2
                 + TWO_THIRDS * g12 * YhYe * WC2R(CHeR, s, t) * delta[p][r]
@@ -3837,15 +3839,19 @@ int RGESolver::func(double logmu, const double y[], double f[], void* params) {
                         ;
             }
         }
-        f[c] *= loop_factor;
+        fierz += 0.5 * f[c];
+        }
+        f[c] = fierz * loop_factor;
         c ++;
     }
     //CeeI
     for (d = 0; d < DWC8I; d ++) {
+        double fierz = 0.;
+        for (int sw = 0; sw < 2; sw ++) {
         p = WC8I_indices[d][0];
-        r = WC8I_indices[d][1];
+        r = WC8I_indices[d][sw ? 3 : 1];
         s = WC8I_indices[d][2];
-        t = WC8I_indices[d][3];
+        t = WC8I_indices[d][sw ? 1 : 3];
 
         f[c] = (geI[p][r] * WC2R(CHeR, s, t) + geR[p][r] * WC2I(CHeI, s, t))
                 +(geI[s][t] * WC2R(CHeR, p, r) + geR[s][t] * WC2I(CHeI, p, r)) //RGE 2
@@ -3889,7 +3895,9 @@ int RGESolver::func(double logmu, const double y[], double f[], void* params) {
             }
 
         }
-        f[c] *= loop_factor;
+        fierz += 0.5 * f[c];
+        }
+        f[c] = fierz * loop_factor;
         c ++;
     }
     //CuuR
@@ -4267,7 +4275,7 @@ int RGESolver::func(double logmu, const double y[], double f[], void* params) {
                         )
                         - 2. * (
                         + (yuR[s][v] * yudagR[w][t] - yuI[s][v] * yudagI[w][t]) * WC7R(CqeR, v, w, p, r)
-                        - -(yuI[s][v] * yudagR[w][t] + yuR[s][v] * yudagI[w][t]) * WC7I(CqeI, v, w, p, r)
+                        -(yuI[s][v] * yudagR[w][t] + yuR[s][v] * yudagI[w][t]) * WC7I(CqeI, v, w, p, r)
                         )
                         ; //RGE 2
             }
