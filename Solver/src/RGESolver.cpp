@@ -1154,8 +1154,8 @@ void RGESolver::EvolveSMEFTOnly(double muI, double muF)
     cachedBasis = CachedBasis::Empty;
     SMEFTevcache.assign(NX * (NX-59),0.);
     // Change the version whenever the matrices change, so that old files are ignored.
-    // v3: corrected one-loop beta functions, all bases (v2: unbarred rho and eta, MFP only).
-    const std::string cacheTag = basisAtLambda + "_v3";
+    // v3 included the one-loop fixes but could still use interchanged CKM defaults.
+    const std::string cacheTag = basisAtLambda + "_v4";
     const std::string filename = "evolution_matrix_" + std::to_string(muI) + "_"
                                + std::to_string(muF) + "_" + cacheTag + ".dat";
     std::ifstream is(filename, std::ios::binary);
