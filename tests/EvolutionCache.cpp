@@ -13,6 +13,7 @@
 
 namespace {
 const std::string prefix = "evolution_matrix_1000.000000_80.385000_";
+const char* const legacyTags[] = {"MFP", "MFP_v2", "UP", "DOWN", "MFP_v3", "UP_v3", "DOWN_v3"};
 
 // Give each archive a distinct CG -> CG entry to identify which matrix was used.
 void writeMatrix(const std::string& tag, double marker)
@@ -37,10 +38,12 @@ void check(RGESolver& solver, double expected)
 
 void testCache()
 {
-    writeMatrix("MFP", 1.);
-    writeMatrix("MFP_v2", 2.);
-    writeMatrix("UP", 3.);
-    writeMatrix("DOWN", 4.);
+    // Files from earlier versions must be ignored in every basis.
+    for (const auto& tag : legacyTags)
+        writeMatrix(tag, 1.);
+    writeMatrix("MFP_v4", 2.);
+    writeMatrix("UP_v4", 3.);
+    writeMatrix("DOWN_v4", 4.);
 
     RGESolver solver;
     solver.GenerateSMInitialConditions(1000., "MFP", "Numeric");
@@ -48,7 +51,7 @@ void testCache()
 
     // HEPfit resets and reinitializes the same solver at each point.
     // Replace the file to distinguish an in-memory hit from a second read.
-    writeMatrix("MFP_v2", 5.);
+    writeMatrix("MFP_v4", 5.);
     solver.Reset();
     solver.GenerateSMInitialConditions(1000., "MFP", "Numeric");
     check(solver, 2.);
@@ -75,7 +78,9 @@ int main()
         std::cerr << e.what() << '\n';
         status = 1;
     }
-    for (const auto& tag : {"MFP", "MFP_v2", "UP", "DOWN"})
+    for (const auto& tag : legacyTags)
+        std::filesystem::remove(prefix + tag + ".dat");
+    for (const auto& tag : {"MFP_v4", "UP_v4", "DOWN_v4"})
         std::filesystem::remove(prefix + tag + ".dat");
     return status;
 }

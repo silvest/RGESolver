@@ -11,7 +11,7 @@ If you use `RGESolver` please cite [https://arxiv.org/abs/2210.06838](https://ar
 
 * `GSL` : The GNU Scientific Library (GSL) is a `C` library for numerical computations. More details can be found
 in the [`GSL` website](https://www.gnu.org/software/gsl/).
-* `BOOST`  : `BOOST` is a set of libraries for the C++ programming language. RGESolver requires only the `BOOST` headers, not the full libraries, thus a header-only installation is sufficient. More details can be found in the [`BOOST` website](https://www.boost.org/).
+* [Boost](https://www.boost.org/) headers and the Boost.Serialization library for reading and writing evolution matrices.
 * `C++11` : A compiler that supports at least `C++11` standard is required.
 ## Installation
 The installation of `RGESolver` requires the availability of `CMake` in the system (version `3.1` or greater). A description of `CMake` and the instructions for its installation can be found in the [`CMake`website](https://cmake.org/).
@@ -50,13 +50,41 @@ After the installation, the example program `ExampleEvolution.cpp` (available in
  g++ -o app ExampleEvolution.cpp `rgesolver-config --cflags` `rgesolver-config --libs`
  ```
 
+### CKM defaults
+
+The default inputs are `s12 = 0.225`, `s13 = 0.003675`, `s23 = 0.042` and
+`delta = 1.167625` radians. The first three inputs are sines of mixing angles.
+Earlier versions interchanged `s13` and `s23`. The overload of
+`GenerateSMInitialConditions` that accepts explicit CKM inputs still takes them
+in the order `s12, s13, s23, delta`.
+
 ### SMEFT evolution matrices
 
-`EvolveSMEFTOnly` stores its matrices in the working directory. With the corrected
-unbarred Wolfenstein parameters, the first MFP run for each scale pair builds
-`evolution_matrix_<muI>_<muF>_MFP_v2.dat`. The solver ignores existing
-`_MFP.dat` files and leaves them in place. UP and DOWN keep their existing files.
-As before, use separate working directories for different fixed SM inputs.
+`EvolveSMEFTOnly` stores its matrices in the working directory. The first run for
+each scale pair and basis (UP, DOWN or MFP) builds
+`evolution_matrix_<muI>_<muF>_<basis>_v4.dat`. Earlier matrices can contain
+the old one-loop terms or the interchanged CKM defaults, including files
+with the `_v3` tag. The solver ignores these files and leaves them in place.
+Use separate working directories and solver instances for different fixed SM
+inputs because the cache key only includes the scales, basis and version.
+
+### Regression tests
+
+After installation, run these checks from the repository root with
+`rgesolver-config` on your `PATH` and a C++17 compiler.
+
+```sh
+testdir=$(mktemp -d)
+c++ -std=c++17 tests/OneLoopTerms.cpp $(rgesolver-config --cflags --libs) -o "$testdir/check-terms"
+c++ -std=c++17 tests/EvolutionCache.cpp $(rgesolver-config --cflags --libs) -o "$testdir/check-cache"
+"$testdir/check-terms"
+mkdir "$testdir/cache"
+(cd "$testdir/cache" && ../check-cache)
+```
+
+`OneLoopTerms` checks the default CKM matrix at construction and after `Reset()`,
+then isolates six one-loop contributions with complex inputs. `EvolutionCache`
+uses an empty directory to check versioning and basis changes with synthetic matrices.
 
 ## Uninstall
 

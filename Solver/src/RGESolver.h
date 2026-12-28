@@ -310,8 +310,8 @@ for what concerns the conventions for the CKM matrix.
 <tr><td>\f$\lambda\f$         <td> 0.1297      
 <tr><td>\f$m_h^2\f$ \f$[\mathrm{GeV}^2]\f$  <td> 15650      
 <tr><td>\f$\sin(\theta_{12})\f$         <td> 0.225     
-<tr><td>\f$\sin(\theta_{13})\f$         <td> 0.042      
-<tr><td>\f$\sin(\theta_{23})\f$         <td> 0.003675    
+<tr><td>\f$\sin(\theta_{13})\f$         <td> 0.003675
+<tr><td>\f$\sin(\theta_{23})\f$         <td> 0.042
 <tr><td>\f$\delta\f$ [rad]       <td> 1.1676     
 </table> 
 <td>
@@ -509,14 +509,13 @@ public:
     /** @name Input/output   */
 
     /**
-     * @brief Getter function for the CKM matrix angles 
-     *  \f$\theta_{12},\theta_{13},\theta_{23}\f$. 
+     * @brief Return the sine of a CKM mixing angle.
      * @details This method should be called only after methods that choose a specific
      *  flavour basis (as \ref GenerateSMInitialConditions or
      * \ref EvolveToBasis ), otherwise the CKM matrix is not updated.
 
      * @param name of the angle (see table \ref SM)
-     * @return The selected CKM angle. 
+     * @return The sine of the selected CKM angle.
      */
     double GetCKMAngle(std::string name) const;
 

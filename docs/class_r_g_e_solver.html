@@ -102,7 +102,7 @@ void&#160;</td><td class="memItemRight" valign="bottom"><b>Setepsabs</b> (double
 <tr class="separator:a7c0c4303beb14f728a70542c8583b3a7"><td class="memSeparator" colspan="2">&#160;</td></tr>
 <tr><td colspan="2"><div class="groupHeader">Input/output &lt;br&gt;</div></td></tr>
 <tr class="memitem:a1bdc3a8209979b9f4c583b47fc4988d4"><td class="memItemLeft" align="right" valign="top">double&#160;</td><td class="memItemRight" valign="bottom"><a class="el" href="class_r_g_e_solver.html#a1bdc3a8209979b9f4c583b47fc4988d4">GetCKMAngle</a> (std::string name)</td></tr>
-<tr class="memdesc:a1bdc3a8209979b9f4c583b47fc4988d4"><td class="mdescLeft">&#160;</td><td class="mdescRight">Getter function for the CKM matrix angles \(\theta_{12},\theta_{13},\theta_{23}\).  <br /></td></tr>
+<tr class="memdesc:a1bdc3a8209979b9f4c583b47fc4988d4"><td class="mdescLeft">&#160;</td><td class="mdescRight">Return the sine of a CKM mixing angle.  <br /></td></tr>
 <tr class="separator:a1bdc3a8209979b9f4c583b47fc4988d4"><td class="memSeparator" colspan="2">&#160;</td></tr>
 <tr class="memitem:a67f092224a036208d5904da39726ce80"><td class="memItemLeft" align="right" valign="top">double&#160;</td><td class="memItemRight" valign="bottom"><a class="el" href="class_r_g_e_solver.html#a67f092224a036208d5904da39726ce80">GetCKMRealPart</a> (int i, int j)</td></tr>
 <tr class="memdesc:a67f092224a036208d5904da39726ce80"><td class="mdescLeft">&#160;</td><td class="mdescRight">Getter function for the CKM matrix (real part)  <br /></td></tr>
@@ -593,10 +593,10 @@ A summary of the operators symmetry classes is given in table <a class="el" href
 <td>\(\sin(\theta_{12})\) </td><td>0.225 <br  />
  </td></tr>
 <tr>
-<td>\(\sin(\theta_{13})\) </td><td>0.042 <br  />
+<td>\(\sin(\theta_{13})\) </td><td>0.003675 <br  />
  </td></tr>
 <tr>
-<td>\(\sin(\theta_{23})\) </td><td>0.003675 <br  />
+<td>\(\sin(\theta_{23})\) </td><td>0.042 <br  />
  </td></tr>
 <tr>
 <td>\(\delta\) [rad] </td><td>1.1676 <br  />
@@ -995,7 +995,7 @@ A summary of the operators symmetry classes is given in table <a class="el" href
       </table>
 </div><div class="memdoc">
 
-<p>Getter function for the CKM matrix angles \(\theta_{12},\theta_{13},\theta_{23}\). </p>
+<p>Return the sine of a CKM mixing angle. </p>
 <p>This method should be called only after methods that choose a specific flavour basis (as <a class="el" href="class_r_g_e_solver.html#af4ed89d1098aa91112cf9e5a39dd8e7f">GenerateSMInitialConditions</a> or <a class="el" href="class_r_g_e_solver.html#a300d0d8643d30cdb49e0df0294793ba2">EvolveToBasis</a> ), otherwise the CKM matrix is not updated.</p>
 <dl class="params"><dt>Parameters</dt><dd>
   <table class="params">
@@ -1003,7 +1003,7 @@ A summary of the operators symmetry classes is given in table <a class="el" href
   </table>
   </dd>
 </dl>
-<dl class="section return"><dt>Returns</dt><dd>The selected CKM angle. </dd></dl>
+<dl class="section return"><dt>Returns</dt><dd>The sine of the selected CKM angle. </dd></dl>
 
 </div>
 </div>
