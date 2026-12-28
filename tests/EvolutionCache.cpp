@@ -37,10 +37,12 @@ void check(RGESolver& solver, double expected)
 
 void testCache()
 {
-    writeMatrix("MFP", 1.);
-    writeMatrix("MFP_v2", 2.);
-    writeMatrix("UP", 3.);
-    writeMatrix("DOWN", 4.);
+    // Files from earlier versions must be ignored in every basis.
+    for (const auto& tag : {"MFP", "MFP_v2", "UP", "DOWN"})
+        writeMatrix(tag, 1.);
+    writeMatrix("MFP_v3", 2.);
+    writeMatrix("UP_v3", 3.);
+    writeMatrix("DOWN_v3", 4.);
 
     RGESolver solver;
     solver.GenerateSMInitialConditions(1000., "MFP", "Numeric");
@@ -48,7 +50,7 @@ void testCache()
 
     // HEPfit resets and reinitializes the same solver at each point.
     // Replace the file to distinguish an in-memory hit from a second read.
-    writeMatrix("MFP_v2", 5.);
+    writeMatrix("MFP_v3", 5.);
     solver.Reset();
     solver.GenerateSMInitialConditions(1000., "MFP", "Numeric");
     check(solver, 2.);
@@ -75,7 +77,7 @@ int main()
         std::cerr << e.what() << '\n';
         status = 1;
     }
-    for (const auto& tag : {"MFP", "MFP_v2", "UP", "DOWN"})
+    for (const auto& tag : {"MFP", "MFP_v2", "UP", "DOWN", "MFP_v3", "UP_v3", "DOWN_v3"})
         std::filesystem::remove(prefix + tag + ".dat");
     return status;
 }

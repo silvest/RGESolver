@@ -1153,8 +1153,9 @@ void RGESolver::EvolveSMEFTOnly(double muI, double muF)
   {
     cachedBasis = CachedBasis::Empty;
     SMEFTevcache.assign(NX * (NX-59),0.);
-    // Legacy MFP matrices used barred rho and eta. UP and DOWN are unchanged.
-    const std::string cacheTag = basis == CachedBasis::MFP ? "MFP_v2" : basisAtLambda;
+    // Change the version whenever the matrices change, so that old files are ignored.
+    // v3: corrected one-loop beta functions, all bases (v2: unbarred rho and eta, MFP only).
+    const std::string cacheTag = basisAtLambda + "_v3";
     const std::string filename = "evolution_matrix_" + std::to_string(muI) + "_"
                                + std::to_string(muF) + "_" + cacheTag + ".dat";
     std::ifstream is(filename, std::ios::binary);

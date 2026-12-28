@@ -52,10 +52,11 @@ After the installation, the example program `ExampleEvolution.cpp` (available in
 
 ### SMEFT evolution matrices
 
-`EvolveSMEFTOnly` stores its matrices in the working directory. With the corrected
-unbarred Wolfenstein parameters, the first MFP run for each scale pair builds
-`evolution_matrix_<muI>_<muF>_MFP_v2.dat`. The solver ignores existing
-`_MFP.dat` files and leaves them in place. UP and DOWN keep their existing files.
+`EvolveSMEFTOnly` stores its matrices in the working directory. The first run for
+each scale pair and basis (UP, DOWN or MFP) builds
+`evolution_matrix_<muI>_<muF>_<basis>_v3.dat`. Files without the `_v3` tag were
+computed before the corrections to the one-loop beta functions. The solver ignores
+them and leaves them in place, so they can be deleted.
 As before, use separate working directories for different fixed SM inputs.
 
 ## Uninstall
