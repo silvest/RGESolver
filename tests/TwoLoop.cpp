@@ -1,0 +1,190 @@
+// Build with an installed RGESolver. No evolution matrices are needed.
+// c++ -std=c++17 tests/TwoLoop.cpp $(rgesolver-config --cflags --libs) -o check-two-loops
+#include "RGESolver.h"
+#include "RGESolverOrders.h"
+#include <cmath>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+int failures = 0;
+constexpr double g1 = 0.35, g2 = 0.64, g3 = 1.1;
+
+void check(const std::string& label, double value, double expected, double tolerance)
+{
+    if (!std::isfinite(value) || std::abs(value - expected) > tolerance) {
+        std::cerr.precision(15);
+        std::cerr << label << " got " << value << ", expected " << expected << '\n';
+        ++failures;
+    }
+}
+
+template <class Solver>
+void setGauge(Solver& s, double a1, double a2, double a3)
+{
+    s.SetCoefficient("g1", a1);
+    s.SetCoefficient("g2", a2);
+    s.SetCoefficient("g3", a3);
+    s.SetCoefficient("lambda", 0.);
+    s.SetCoefficient("mh2", 0.);
+    for (auto y : {"YuR", "YuI", "YdR", "YdI", "YeR", "YeI"})
+        for (int p = 0; p < 3; ++p)
+            for (int r = 0; r < 3; ++r)
+                s.SetCoefficient(y, 0., p, r);
+}
+
+// Two-loop beta function times (16 pi^2)^2: one leading-log step with
+// log(muF/muI) = 1, with two loops minus with one.
+template <class Set, class Get>
+double beta2(Set set, Get get)
+{
+    double x[2];
+    for (int loops : {1, 2}) {
+        RGESolver s;
+        s.SetLoopOrder(loops);
+        set(s);
+        s.Evolve("Approximate", 1000., 1000. * std::exp(1.));
+        x[loops - 1] = get(s);
+    }
+    return (x[1] - x[0]) * std::pow(16. * std::pow(std::acos(-1.), 2), 2);
+}
+
+// Machacek and Vaughn, Nucl. Phys. B222 (1983) 83, with g1 = g'
+void checkGaugeCouplings()
+{
+    constexpr double yt = 0.9, yb = 0.3, ytau = 0.2;
+    const auto set = [&](RGESolver& s) {
+        setGauge(s, g1, g2, g3);
+        s.SetCoefficient("YuR", yt, 2, 2);
+        s.SetCoefficient("YdI", yb, 1, 2);
+        s.SetCoefficient("YeR", ytau, 0, 1);
+    };
+    const double u = yt*yt, d = yb*yb, e = ytau*ytau, a1 = g1*g1, a2 = g2*g2, a3 = g3*g3;
+    const double expected[] = {
+        g1*a1 * (199./18.*a1 + 9./2.*a2 + 44./3.*a3 - 17./6.*u - 5./6.*d - 5./2.*e),
+        g2*a2 * (3./2.*a1 + 35./6.*a2 + 12.*a3 - 3./2.*u - 3./2.*d - 1./2.*e),
+        g3*a3 * (11./6.*a1 + 9./2.*a2 - 26.*a3 - 2.*u - 2.*d)};
+    const std::string names[] = {"g1", "g2", "g3"};
+    for (int i = 0; i < 3; ++i)
+        check("two-loop beta of " + names[i],
+              beta2(set, [&](RGESolver& s) { return s.GetCoefficient(names[i]); }), expected[i], 1.e-10);
+}
+
+// QCD: the scalar densities run like the inverse of a quark mass and the
+// tensor current like the transversity (six flavours, MSbar, g3^4 terms).
+void checkQuarkCurrents()
+{
+    const auto test = [](const std::string& name, double expected) {
+        for (const std::string part : {"R", "I"})
+            check("two-loop beta of " + name + part, beta2(
+                [&](RGESolver& s) { setGauge(s, 0., 0., g3); s.SetCoefficient(name + part, 1., 0, 1, 1, 2); },
+                [&](RGESolver& s) { return s.GetCoefficient(name + part, 0, 1, 1, 2); }),
+                  expected * std::pow(g3, 4), 1.e-9);
+    };
+    test("Cledq", -108.);
+    test("Clequ1", -108.);
+    test("Clequ3", 172./3.);
+}
+
+template <class Solver>
+void setPoint(Solver& s)
+{
+    setGauge(s, g1, g2, g3);
+    s.SetCoefficient("lambda", 0.1);
+    s.SetCoefficient("mh2", 15000.);
+    s.SetCoefficient("YuR", 0.8, 2, 2);
+    s.SetCoefficient("YuI", 0.03, 1, 2);
+    s.SetCoefficient("YdR", 0.02, 2, 2);
+    s.SetCoefficient("YeR", 0.01, 2, 2);
+    const double C = 1.e-8;
+    s.SetCoefficient("CHG", C);
+    s.SetCoefficient("CuBR", C, 2, 2);
+    s.SetCoefficient("Cqq1R", C, 2, 2, 2, 2);
+    s.SetCoefficient("Clequ3I", C, 0, 0, 2, 2);
+}
+
+std::vector<double> results(const RGESolver& s, double unit = 1.e-8)
+{
+    return {s.GetCoefficient("g3"), s.GetCoefficient("CHG") / unit, s.GetCoefficient("CuHR", 2, 2) / unit,
+            s.GetCoefficient("CuBR", 2, 2) / unit, s.GetCoefficient("CHq1R", 2, 2) / unit,
+            s.GetCoefficient("Cqq1R", 2, 2, 2, 2) / unit, s.GetCoefficient("CeWI", 0, 0) / unit};
+}
+
+// Numeric evolution: numbers of this code. The ones with one loop are those
+// of the version before the two-loop option.
+void checkEvolution()
+{
+    const std::vector<double> reference[] = {
+        {1.5617953749, 1.76301157056, -1.73348532439, 0.7179237286,
+         -0.28748092402, 0.963758196348, 0.0979631893378},
+        {1.59449069484, 1.86759101588, -2.38923505346, 0.686686358734,
+         -0.300619859947, 0.950416149098, 0.10786697608}};
+    for (int loops : {1, 2}) {
+        RGESolver s;
+        s.SetLoopOrder(loops);
+        s.Reset(); // keeps the option
+        setPoint(s);
+        s.Evolve("Numeric", 10000., 91.2);
+        const auto r = results(s);
+        for (size_t i = 0; i < r.size(); ++i)
+            check(std::to_string(loops) + " loop(s), result " + std::to_string(i), r[i], reference[loops - 1][i], 1.e-8);
+    }
+
+    // One loop is the default, and it comes back exactly
+    std::vector<double> x[2];
+    for (int i : {0, 1}) {
+        RGESolver s;
+        if (i == 1) {
+            s.SetLoopOrder(2);
+            s.SetLoopOrder(1);
+        }
+        setPoint(s);
+        s.Evolve("Numeric", 10000., 91.2);
+        x[i] = results(s);
+    }
+    for (size_t i = 0; i < x[0].size(); ++i)
+        check("one loop again, result " + std::to_string(i), x[1][i], x[0][i], 0.);
+}
+
+// Separate orders: tree level + one loop is the one-loop running
+void checkOrders()
+{
+    RGESolver s;
+    setPoint(s);
+    s.Evolve("Numeric", 10000., 91.2);
+    RGESolverOrders o;
+    setPoint(o);
+    o.Evolve("Numeric", 10000., 91.2);
+    const double tree = o.GetCoefficient(0, "CHG"), one = o.GetCoefficient(1, "CHG"), two = o.GetCoefficient(2, "CHG");
+    check("order 0", tree / 1.e-8, 1., 1.e-12);
+    check("orders 0 + 1", (tree + one) / 1.e-8, s.GetCoefficient("CHG") / 1.e-8, 1.e-10);
+    check("sum of the orders", o.GetCoefficient(-1, "CHG") / 1.e-8, (tree + one + two) / 1.e-8, 1.e-12);
+}
+
+void checkScheme()
+{
+    RGESolver s;
+    bool refused = false;
+    try {
+        s.SetTwoLoopScheme("unknown");
+    } catch (const std::invalid_argument&) {
+        refused = true;
+    }
+    if (!refused || s.GetTwoLoopScheme() != "NDR") {
+        std::cerr << "SetTwoLoopScheme accepted an unknown scheme\n";
+        ++failures;
+    }
+}
+}
+
+int main()
+{
+    checkGaugeCouplings();
+    checkQuarkCurrents();
+    checkEvolution();
+    checkOrders();
+    checkScheme();
+    return failures != 0;
+}

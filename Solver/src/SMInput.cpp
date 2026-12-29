@@ -262,7 +262,7 @@ void RGESolver::EvolveSMOnly(std::string method, double muI, double muF)
         if (method == "Approximate") {
             double beta[59] = {0.};
             double Log_muF_over_muI = log(muF / muI);
-            /*int status = */funcSMOnly(10., x, beta, NULL);
+            /*int status = */sysSMOnly.function(10., x, beta, sysSMOnly.params);
             for (int i = 0; i < 59; i++) {
                 x[i] += beta[i] * Log_muF_over_muI;
             }

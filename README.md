@@ -58,6 +58,13 @@ Earlier versions interchanged `s13` and `s23`. The overload of
 `GenerateSMInitialConditions` that accepts explicit CKM inputs still takes them
 in the order `s12, s13, s23, delta`.
 
+### Two-loop running
+By default the running is done with the one-loop beta functions. `SetLoopOrder(2)`, called before `GenerateSMInitialConditions` and before the evolution, adds the two-loop beta functions of [arXiv:2601.19974](https://arxiv.org/abs/2601.19974), translated to the Warsaw basis and to the conventions of `RGESolver`. All the evolution methods can be used, and `Reset` keeps the option. The two-loop terms depend on the renormalization scheme, chosen with `SetTwoLoopScheme`: for now only `"NDR"` (default), naive dimensional regularization with the prescription of that reference for the evanescent operators; any other name throws `std::invalid_argument`. `SetNDRParameters` sets its reading point parameter `xi_rp` (1 by default).
+
+The class `RGESolverOrders` (header `RGESolverOrders.h`) returns the orders separately, with resummed logarithms: `GetCoefficient(n, name, ...)` with `n = 0` (tree level), `1` (one-loop running), `2` (two-loop running), `3` (one-loop matching, optional input given with `SetCoefficientOneLoop`) and `-1` (their sum). See `Examples/ExampleTwoLoop.cpp`.
+
+The two-loop running gives a complete next-to-leading-logarithm result only together with the one-loop matching at the high scale and the one-loop corrections to the observables, in the same scheme.
+
 ### SMEFT evolution matrices
 
 `EvolveSMEFTOnly` stores its matrices in the working directory. The first run for
@@ -67,6 +74,8 @@ the old one-loop terms or the interchanged CKM defaults, including files
 with the `_v3` tag. The solver ignores these files and leaves them in place.
 Use separate working directories and solver instances for different fixed SM
 inputs because the cache key only includes the scales, basis and version.
+With two loops the names end in `_v4_2L.dat`, also with the scheme and its
+parameters if they are not the default ones.
 
 ### Regression tests
 
@@ -77,7 +86,9 @@ After installation, run these checks from the repository root with
 testdir=$(mktemp -d)
 c++ -std=c++17 tests/OneLoopTerms.cpp $(rgesolver-config --cflags --libs) -o "$testdir/check-terms"
 c++ -std=c++17 tests/EvolutionCache.cpp $(rgesolver-config --cflags --libs) -o "$testdir/check-cache"
+c++ -std=c++17 tests/TwoLoop.cpp $(rgesolver-config --cflags --libs) -o "$testdir/check-two-loops"
 "$testdir/check-terms"
+"$testdir/check-two-loops"
 mkdir "$testdir/cache"
 (cd "$testdir/cache" && ../check-cache)
 ```
@@ -85,6 +96,9 @@ mkdir "$testdir/cache"
 `OneLoopTerms` checks the default CKM matrix at construction and after `Reset()`,
 then isolates six one-loop contributions with complex inputs. `EvolutionCache`
 uses an empty directory to check versioning and basis changes with synthetic matrices.
+`TwoLoop` compares two-loop terms with known results (gauge couplings, and the QCD
+running of scalar and tensor currents), and the evolution with reference numbers;
+the one-loop ones are those of the version before the two-loop option.
 
 ## Uninstall
 

@@ -642,6 +642,32 @@ public:
     void SaveOutputFile(std::string filename,
             std::string format);
 
+    /** @name Two loops (TwoLoop.cpp) */
+    ///@{
+    /**
+     * @brief Chooses the running: 1 = one loop (default), 2 = one and two loops.
+     * @details It acts on all the evolution methods, including the generation of the SM initial conditions: 
+     * call it before them. \ref Reset does not change it.
+     */
+    void SetLoopOrder(int order);
+    int GetLoopOrder() const { return loopOrder; }
+    /**
+     * @brief Renormalization scheme of the two-loop beta functions. No effect at one loop.
+     * @param scheme "NDR" (default and only one for now): naive dimensional regularization with the prescription of 
+     * arXiv:2601.19974 for the evanescent operators and the reading point, see \ref SetNDRParameters.
+     * Any other name throws std::invalid_argument and changes nothing.
+     */
+    void SetTwoLoopScheme(const std::string& scheme);
+    std::string GetTwoLoopScheme() const;
+    /**
+     * @brief Parameters of the scheme "NDR" (arXiv:2601.19974).
+     * @param xi_rp reading-point parameter of the paper, default 1
+     * @param s_dip sign of the dipole terms of Eq. (A.10); no effect if xi_rp = 1
+     * @param pdfY CP-odd terms of the beta functions of the Yukawa matrices: 0 = ancillary .m file, 1 = ancillary PDF
+     */
+    void SetNDRParameters(double xi_rp, double s_dip = 1., double pdfY = 0.);
+    ///@}
+
 
 
 
@@ -750,6 +776,18 @@ private:
     static int funcSMOnly(double logmu, const double y[],
             double f[], void* params);
 
+
+    /** @name Two loops (TwoLoop.cpp) */
+    ///@{
+    static int func2Loop(double logmu, const double y[], double f[], void* params);
+    static int funcSMOnly2Loop(double logmu, const double y[], double f[], void* params);
+    std::string LoopTag() const; // added to the name of the stored evolution matrix
+    int loopOrder = 1;
+    int scheme_ = 0; // position in the list of schemes of TwoLoop.cpp
+    double xi_rp_ = 1., s_dip_ = 1., pdfY_ = 0.;
+    double twoLoopWeight = 1.; // factor of the two-loop terms, used by RGESolverOrders
+    friend class RGESolverOrders;
+    ///@}
 
         /**
          * @brief governs the inclusion of SMEFT contributions in the beta functions of SM parameters
