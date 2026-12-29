@@ -280,6 +280,44 @@ void checkScheme()
 }
 }
 
+// Changes between two evolutions: the orders 0 + 1, and the order 3, against RGESolver with C and with C + C1
+void checkChangesBetweenEvolutions()
+{
+    const double C = 1.e-6, C1 = 1.e-8;
+    const std::string changes[] = {"SetCoefficient of an SM parameter", "SetCoefficient", "GenerateSMInitialConditions", "Setepsrel"};
+    for (int k = 0; k < 4; ++k) {
+        RGESolverOrders o;
+        o.GenerateSMInitialConditions(10000., "UP", "Numeric");
+        o.SetCoefficient("CHG", C);
+        o.SetCoefficient("CHB", 2. * C);
+        o.SetCoefficientOneLoop("CHG", C1);
+        o.Evolve("Numeric", 10000., 1000.);
+        const double shift = o.GetCoefficient(3, "CHB");
+        if (k == 0) o.SetCoefficient("g3", 1.2);
+        if (k == 1) o.SetCoefficient("CHB", 5. * C);
+        if (k == 2) o.GenerateSMInitialConditions(1000., "UP", "Numeric");
+        if (k == 3) o.Setepsrel(1.e-9);
+        o.Evolve("Numeric", 1000., 91.2);
+        RGESolver s[2];
+        for (int i : {0, 1}) {
+            s[i].GenerateSMInitialConditions(10000., "UP", "Numeric");
+            s[i].SetCoefficient("CHG", C + i * C1);
+            s[i].SetCoefficient("CHB", 2. * C);
+            s[i].Evolve("Numeric", 10000., 1000.);
+            if (k == 0) s[i].SetCoefficient("g3", 1.2);
+            if (k == 1) s[i].SetCoefficient("CHB", 5. * C + i * shift);
+            if (k == 2) s[i].GenerateSMInitialConditions(1000., "UP", "Numeric");
+            if (k == 3) s[i].Setepsrel(1.e-9);
+            s[i].Evolve("Numeric", 1000., 91.2);
+        }
+        for (auto name : {"CHG", "CHB", "CG"}) {
+            check(changes[k] + " between two evolutions, orders 0 + 1 of " + name, (o.GetCoefficient(0, name) + o.GetCoefficient(1, name)) / C, s[0].GetCoefficient(name) / C, 1.e-12);
+            check(changes[k] + " between two evolutions, order 3 of " + name, o.GetCoefficient(3, name) / C1, (s[1].GetCoefficient(name) - s[0].GetCoefficient(name)) / C1, 1.e-7);
+        }
+        check(changes[k] + " between two evolutions, order 3 of g3", o.GetCoefficient(3, "g3"), s[1].GetCoefficient("g3") - s[0].GetCoefficient("g3"), 1.e-12);
+    }
+}
+
 int main()
 {
     checkGaugeCouplings();
@@ -290,6 +328,7 @@ int main()
     checkOrder2();
     checkSetters();
     checkMatching();
+    checkChangesBetweenEvolutions();
     checkScheme();
     return failures != 0;
 }

@@ -49,15 +49,6 @@ public:
     RGESolverOrders(const RGESolverOrders&) = delete;
     RGESolverOrders& operator=(const RGESolverOrders&) = delete;
 
-    /**
-     * @brief Applies f(solver) to the solvers of the orders 0 to 2, for any other setting: ForEach([](RGESolver& s) { s.Setepsrel(1e-5); })
-     * @details The precision is also used for the order 3. To change parameters or coefficients use SetCoefficient instead.
-     */
-    template<class F> void ForEach(F f)
-    {
-        for (auto& s : S) f(s);
-    }
-
     /** @brief Arguments of RGESolver::GenerateSMInitialConditions */
     template<class... A> void GenerateSMInitialConditions(A&&... a)
     {
@@ -74,6 +65,17 @@ public:
     void SetNDRParameters(double xi_rp, double s_dip = 1., double pdfY = 0.)
     {
         ForEach([&](RGESolver& s) { s.SetNDRParameters(xi_rp, s_dip, pdfY); });
+    }
+
+    /** @brief Relative and absolute errors of the numerical integration, for all the orders: see RGESolver */
+    void Setepsrel(double epsrel)
+    {
+        ForEach([&](RGESolver& s) { s.Setepsrel(epsrel); });
+    }
+
+    void Setepsabs(double epsabs)
+    {
+        ForEach([&](RGESolver& s) { s.Setepsabs(epsabs); });
     }
 
     /**
@@ -99,7 +101,7 @@ public:
         M->SetCoefficient(name, value, indices...);
     }
 
-    /** @brief SM parameters to their default values and all the coefficients to zero */
+    /** @brief SM parameters and precision to their default values, and all the coefficients to zero */
     void Reset()
     {
         ForEach([](RGESolver& s) { s.Reset(); });
@@ -145,6 +147,12 @@ public:
     }
 
 private:
+
+    /** @brief Applies f(solver) to the solvers of the orders 0 to 2. The order 3 does not change */
+    template<class F> void ForEach(F f)
+    {
+        for (auto& s : S) f(s);
+    }
 
     static bool IsDimension6(const std::string& name) { return name.compare(0, 1, "C") == 0; }
 
