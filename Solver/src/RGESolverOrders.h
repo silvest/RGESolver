@@ -2,6 +2,7 @@
 #define RGESolverOrders_h
 
 #include "RGESolver.h"
+#include <algorithm>
 #include <iostream>
 #include <memory>
 
@@ -44,7 +45,7 @@ public:
     template<class F> void ForEach(F f)
     {
         for (auto& s : S) f(s);
-        if (M) f(*M);
+        if (added) f(*M); // after an evolution M has C + C1
     }
 
     /** @brief Arguments of RGESolver::GenerateSMInitialConditions */
@@ -68,19 +69,19 @@ public:
     template<class... A> void SetCoefficient(const A&... a)
     {
         for (auto& s : S) s.SetCoefficient(a...);
+        if (added) M->SetCoefficient(a...); // after an evolution M has C + C1
     }
 
     /** @brief One-loop matching contribution to the coefficient at the initial scale (optional). Same arguments */
-    template<class... A> void SetCoefficientOneLoop(const A&... a)
+    template<class... A> void SetCoefficientOneLoop(const std::string& name, double value, A... indices)
     {
-        if (!M) {
-            M.reset(new RGESolver);
-            Copy(*M, S[1], 0, 59);
-            M->basisAtLambda = S[1].basisAtLambda;
-            M->epsrel_ = S[1].epsrel_;
-            M->epsabs_ = S[1].epsabs_;
+        if (!M) M.reset(new RGESolver);
+        if (!matching) { // no SM parameters in the order 3; Run copies those of S[1]
+            M->Init();
+            std::fill(M->x, M->x + 59, 0.);
+            M->Update();
         }
-        M->SetCoefficient(a...);
+        M->SetCoefficient(name, value + (added ? S[1].GetCoefficient(name, indices...) : 0.), indices...);
         matching = true;
     }
 
@@ -88,6 +89,7 @@ public:
     void Reset()
     {
         ForEach([](RGESolver& s) { s.Reset(); });
+        if (M) M->Reset();
         matching = added = false;
     }
 
@@ -143,8 +145,14 @@ private:
     template<class F> void Run(F evolve)
     {
         if (matching && !added) {
-            Copy(*M, S[0], 59, NX);
+            Copy(*M, S[1], 0, 59);
+            Copy(*M, S[1], 59, NX);
+            M->basisAtLambda = S[1].basisAtLambda;
             added = true;
+        }
+        if (matching) {
+            M->epsrel_ = S[1].epsrel_;
+            M->epsabs_ = S[1].epsabs_;
         }
         for (int k = 1; k < 4; k++) evolve(S[k]);
         if (matching) evolve(*M);

@@ -163,6 +163,38 @@ void checkOrders()
     check("sum of the orders", o.GetCoefficient(-1, "CHG") / 1.e-8, (tree + one + two) / 1.e-8, 1.e-12);
 }
 
+// The one-loop matching (order 3) runs as the orders 0 + 1 and has no part in the SM parameters. Six sets of coefficients with
+// the same object. g3 changed: 1 after SetCoefficientOneLoop, 2 before it, 3 between two evolutions. Between two evolutions:
+// 4 SM parameters generated again, 5 a new one-loop matching, 6 the first one (only CHG, so that it does not run exactly as
+// the orders 0 + 1, with the coefficients generated in the first evolution).
+void checkMatching()
+{
+    const double C = 1.e-8;
+    RGESolverOrders o;
+    for (int set = 1; set <= 6; set++) {
+        o.Reset();
+        o.GenerateSMInitialConditions(10000., "UP", "Numeric");
+        double strong = o.GetCoefficient(-1, "g3");
+        o.SetCoefficient("CHG", C);
+        if (set == 2) o.SetCoefficient("g3", strong = g3);
+        if (set < 6) {
+            o.SetCoefficientOneLoop("CHG", 0.01 * C);
+            check("order 3 at the initial scale", o.GetCoefficient(3, "CHG") / C, 0.01, 1.e-12);
+            check("g3 at the initial scale, sum of the orders", o.GetCoefficient(-1, "g3"), strong, 1.e-12);
+        }
+        if (set == 1 || set == 4) o.SetCoefficient("g3", g3);
+        if (set > 2) {
+            o.Evolve("Numeric", 10000., 1000.);
+            if (set == 3) o.SetCoefficient("g3", g3);
+            if (set == 4) o.GenerateSMInitialConditions(1000., "UP", "Numeric");
+            if (set > 4) o.SetCoefficientOneLoop("CHG", 0.01 * (o.GetCoefficient(0, "CHG") + o.GetCoefficient(1, "CHG")));
+        }
+        o.Evolve("Numeric", set > 2 ? 1000. : 10000., 91.2);
+        check("order 3", o.GetCoefficient(3, "CHG") / (0.01 * C), (o.GetCoefficient(0, "CHG") + o.GetCoefficient(1, "CHG")) / C, set == 6 ? 0.01 : 1.e-4);
+        check("g3, order 3", o.GetCoefficient(3, "g3"), 0., 1.e-4);
+    }
+}
+
 void checkScheme()
 {
     RGESolver s;
@@ -185,6 +217,7 @@ int main()
     checkQuarkCurrents();
     checkEvolution();
     checkOrders();
+    checkMatching();
     checkScheme();
     return failures != 0;
 }
