@@ -1,6 +1,7 @@
 // BetaFunction2Loop_NDR.cpp: two-loop beta functions of the SMEFT in the Warsaw basis, conventions and array layout of RGESolver::func.
 // Source: arXiv:2601.19974 (Born, Fuentes-Martin, Thomsen), translated to the Warsaw basis and to the conventions of RGESolver.
-// Written by make_beta2loop.py from warsaw.json.gz. Do not edit the formulas by hand.
+// Written by tools/TwoLoop_NDR/regenerate.sh from the ancillary file of version 2. Do not edit the formulas by hand.
+// The scheme choices and the open questions about the source are in tools/TwoLoop_NDR/README.md.
 //
 // Notation
 //   u, d, e          Yukawa matrices Yu, Yd, Ye;  U, D, E  their hermitian conjugates;  Uud = Yu^+ Yu Yd, ...;  one = unit matrix

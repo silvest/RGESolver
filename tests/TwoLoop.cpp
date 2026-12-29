@@ -148,6 +148,27 @@ void checkEvolution()
         check("one loop again, result " + std::to_string(i), x[1][i], x[0][i], 0.);
 }
 
+// Reading point of the scheme NDR. From xi_rp = 1 to 0 the coefficients of the dipoles change by the terms of Eq. (A.10) of
+// arXiv:2601.19974, CeW = 3 g2 s_dip (xi_rp - 1) Yu Clequ3 and CeB = -5 g1 s_dip (xi_rp - 1) Yu Clequ3. At order g3^2 their
+// two-loop beta functions change by that times the anomalous dimensions of Yu (-8) and of Clequ3 (8/3).
+// s_dip = 1: signs opposite to the printed ones; s_dip = -1: printed signs.
+void checkReadingPoint()
+{
+    constexpr double small = 1.e-3; // for g1, g2 and Yu: other terms are of higher order in them
+    const auto dipole = [&](const std::string& name, double xi_rp, double s_dip) {
+        return beta2([&](RGESolver& s) {
+            s.SetNDRParameters(xi_rp, s_dip);
+            setGauge(s, small, small, g3);
+            s.SetCoefficient("YuR", small, 2, 2);
+            s.SetCoefficient("Clequ3R", 1., 0, 0, 2, 2);
+        }, [&](RGESolver& s) { return s.GetCoefficient(name, 0, 0); }) / (small * small * g3 * g3);
+    };
+    for (double sign : {1., -1.}) {
+        check("reading point, CeW", dipole("CeWR", 0., sign) - dipole("CeWR", 1., sign), sign * 16., 1.e-4);
+        check("reading point, CeB", dipole("CeBR", 0., sign) - dipole("CeBR", 1., sign), -sign * 80./3., 1.e-4);
+    }
+}
+
 // Separate orders: tree level + one loop is the one-loop running
 void checkOrders()
 {
@@ -161,6 +182,54 @@ void checkOrders()
     check("order 0", tree / 1.e-8, 1., 1.e-12);
     check("orders 0 + 1", (tree + one) / 1.e-8, s.GetCoefficient("CHG") / 1.e-8, 1.e-10);
     check("sum of the orders", o.GetCoefficient(-1, "CHG") / 1.e-8, (tree + one + two) / 1.e-8, 1.e-12);
+}
+
+// Order 2 against a known value, the one of checkQuarkCurrents: sign and normalization of the numerical derivative
+void checkOrder2()
+{
+    RGESolverOrders o;
+    setGauge(o, 0., 0., g3);
+    o.SetCoefficient("CledqR", 1., 0, 1, 1, 2);
+    o.Evolve("Approximate", 1000., 1000. * std::exp(1.));
+    check("order 2 of CledqR", o.GetCoefficient(2, "CledqR", 0, 1, 1, 2) * std::pow(16. * std::pow(std::acos(-1.), 2), 2),
+          -108. * std::pow(g3, 4), 1.e-8);
+}
+
+// The two setters do not change what the other one has given, in both call orders, before and after an evolution.
+// The one-loop matching is only for dimension-6 coefficients.
+void checkSetters()
+{
+    const auto refused = [](RGESolverOrders& o) {
+        const double before = o.GetCoefficient(3, "g3");
+        int thrown = 0;
+        try { o.SetCoefficientOneLoop("g3", 0.01); } catch (const std::invalid_argument&) { ++thrown; }
+        try { o.SetCoefficientOneLoop("YuR", 0.01, 2, 2); } catch (const std::invalid_argument&) { ++thrown; }
+        try { o.SetCoefficientOneLoop("dg3", 0.01); } catch (const std::invalid_argument&) { ++thrown; }
+        check("other parameters refused by SetCoefficientOneLoop", thrown, 3., 0.);
+        check("order 3 of g3 after that", o.GetCoefficient(3, "g3"), before, 0.);
+    };
+    for (bool evolved : {false, true})
+        for (bool treeFirst : {false, true}) {
+            RGESolverOrders o;
+            o.GenerateSMInitialConditions(3000., "UP", "Numeric");
+            refused(o);
+            o.SetCoefficient("CHG", 1.e-8);
+            o.SetCoefficient("Cqq1R", 1.e-8, 0, 1, 1, 2);
+            o.SetCoefficientOneLoop("CHG", 1.e-10);
+            o.SetCoefficientOneLoop("Cqq1R", 1.e-10, 0, 1, 1, 2);
+            if (evolved) o.Evolve("Numeric", 3000., 3000.); // no running
+            refused(o);
+            for (bool tree : {treeFirst, !treeFirst}) {
+                if (tree) {
+                    o.SetCoefficient("CHG", 2.e-8);
+                    o.SetCoefficient("Cqq1R", 2.e-8, 0, 1, 1, 2);
+                } else o.SetCoefficientOneLoop("CHG", 3.e-10);
+            }
+            check("order 0 of CHG", o.GetCoefficient(0, "CHG") / 1.e-8, 2., 1.e-12);
+            check("order 3 of CHG", o.GetCoefficient(3, "CHG") / 1.e-10, 3., 1.e-10);
+            check("sum of the orders of CHG", o.GetCoefficient(-1, "CHG") / 1.e-8, 2.03, 1.e-12);
+            check("order 3 of Cqq1", o.GetCoefficient(3, "Cqq1R", 0, 1, 1, 2) / 1.e-10, 1., 1.e-10);
+        }
 }
 
 // The one-loop matching (order 3) runs as the orders 0 + 1 and has no part in the SM parameters. Six sets of coefficients with
@@ -216,7 +285,10 @@ int main()
     checkGaugeCouplings();
     checkQuarkCurrents();
     checkEvolution();
+    checkReadingPoint();
     checkOrders();
+    checkOrder2();
+    checkSetters();
     checkMatching();
     checkScheme();
     return failures != 0;

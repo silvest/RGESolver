@@ -656,13 +656,18 @@ public:
      * @param scheme "NDR" (default and only one for now): naive dimensional regularization with the prescription of 
      * arXiv:2601.19974 for the evanescent operators and the reading point, see \ref SetNDRParameters.
      * Any other name throws std::invalid_argument and changes nothing.
+     * @warning The running of the dipoles into the CP-odd operators CHGtilde, CHWtilde, CHBtilde and CHWtildeB depends on a
+     * reading point that the authors could not verify (Section 3.2.5): see "Limitations of the two-loop terms" in README.md.
      */
     void SetTwoLoopScheme(const std::string& scheme);
     std::string GetTwoLoopScheme() const;
     /**
      * @brief Parameters of the scheme "NDR" (arXiv:2601.19974).
      * @param xi_rp reading-point parameter of the paper, default 1
-     * @param s_dip sign of the dipole terms of Eq. (A.10); no effect if xi_rp = 1
+     * @param s_dip sign of the dipole terms (Q_eW, Q_eB) of Eq. (A.10), which are proportional to xi_rp - 1:
+     * +1 (default) = opposite to the printed ones, -1 = as printed. No effect if xi_rp = 1.
+     * Reason for the default: these terms are linear in the gauge couplings and are printed as in arXiv:2211.09144,
+     * which has D = d - i g A, while the Warsaw basis of that appendix (footnote 26) and this class have D = d + i g A
      * @param pdfY CP-odd terms of the beta functions of the Yukawa matrices: 0 = ancillary .m file, 1 = ancillary PDF
      */
     void SetNDRParameters(double xi_rp, double s_dip = 1., double pdfY = 0.);

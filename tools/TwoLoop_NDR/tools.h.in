@@ -1,0 +1,204 @@
+// BetaFunction2Loop_NDR.cpp: two-loop beta functions of the SMEFT in the Warsaw basis, conventions and array layout of RGESolver::func.
+// Source: arXiv:2601.19974 (Born, Fuentes-Martin, Thomsen), translated to the Warsaw basis and to the conventions of RGESolver.
+// Written by tools/TwoLoop_NDR/regenerate.sh from the ancillary file of version 2. Do not edit the formulas by hand.
+// The scheme choices and the open questions about the source are in tools/TwoLoop_NDR/README.md.
+//
+// Notation
+//   u, d, e          Yukawa matrices Yu, Yd, Ye;  U, D, E  their hermitian conjugates;  Uud = Yu^+ Yu Yd, ...;  one = unit matrix
+//   tr_uU, ...       traces;  g1_2 = g1^2, ...;  mh2 = 2 lambda v^2
+//   C_c              complex conjugate of the coefficient C;   X_T  transpose of the matrix X
+//   C_pUu_rd         coefficient C (indices p r s t) with its index p contracted with Yu^+ Yu and its index r with Yd
+//   C_tr23dD         coefficient C with its indices 2, 3 (counted from 0) contracted with Yd Yd^+: matrix in the two other indices
+//   n_...            the same with all indices contracted: complex number
+// Each function beta_X() writes dX/dln(mu) * (16 pi^2)^2. Terms related by hermitian conjugation or by the flavour symmetry of X are written once
+// and added by store(): numbers and hermitian coefficients + h.c.; Cll, Cqq1, Cqq3, Cuu, Cdd + (pr <-> st) + h.c.; Cee also (p <-> s).
+#include <vector>
+#include <algorithm>
+#include <stdexcept>
+#include <cstring>
+
+namespace beta2loop_NDR {
+
+struct Num { double r, i; };
+struct Mat { double v[18]; double operator[](int k) const { return v[k]; } };        // [i j] = 3 i + j
+struct Ten { double v[162]; double operator[](int k) const { return v[k]; } };       // [i j k l] = 27 i + 9 j + 3 k + l
+
+// A = EXPR, A += EXPR, A += i EXPR for all the elements k of a matrix (M) or of a tensor (T)
+#define SETM(A, EXPR) { double *__restrict a_ = (A).v; for (int k = 0; k < 18; k++) a_[k] = EXPR; }
+#define ADDM(A, EXPR) { double *__restrict a_ = (A).v; for (int k = 0; k < 18; k++) a_[k] += EXPR; }
+#define ADDIM(A, EXPR) { Mat b_; SETM(b_, EXPR) for (int k = 0; k < 18; k += 2) { (A).v[k] -= b_.v[k + 1]; (A).v[k + 1] += b_.v[k]; } }
+#define SETT(A, EXPR) { double *__restrict a_ = (A).v; for (int k = 0; k < 162; k++) a_[k] = EXPR; }
+#define ADDT(A, EXPR) { double *__restrict a_ = (A).v; for (int k = 0; k < 162; k++) a_[k] += EXPR; }
+#define ADDIT(A, EXPR) { Ten b_; SETT(b_, EXPR) for (int k = 0; k < 162; k += 2) { (A).v[k] -= b_.v[k + 1]; (A).v[k + 1] += b_.v[k]; } }
+template<class X> inline void zero(X &a) { std::fill(a.v, a.v + sizeof(a.v) / sizeof(double), 0.); }
+
+static const int STR[4] = {27, 9, 3, 1};
+
+// one complex number as a vector of two doubles (extension of gcc and clang); z w = z Re(w) + swap(z) (-Im(w), Im(w))
+typedef double Cx __attribute__((vector_size(16)));
+inline Cx get(const double *p) { Cx a; std::memcpy(&a, p, 16); return a; }
+inline void put(double *p, Cx a) { std::memcpy(p, &a, 16); }
+inline Cx both(double a) { const Cx b = {a, a}; return b; }
+inline Cx alt(double a) { const Cx b = {-a, a}; return b; }
+#if defined(__clang__)
+inline Cx swap(Cx a) { return __builtin_shufflevector(a, a, 1, 0); }
+#else
+inline Cx swap(Cx a) { typedef long long Ix __attribute__((vector_size(16))); const Ix m = {1, 0}; return __builtin_shuffle(a, m); }
+#endif
+
+// slot<m>(o, x, w): o += x with its index m contracted with the matrix w: sum_a x[..a..] w[a, m]; slotT<m>: sum_a w[m, a] x[..a..]
+// (for matrices slot<0>: w^T x, slotT<0>: w x, slot<1>: x w, slotT<1>: x w^T). setslot: o = ...
+// S = stride of the index m, N = number of elements, T = transposed w, ADD = add to o
+template<int S, int N, bool T, bool ADD> static void contract(double *o, const double *x, const double *w)
+{
+    Cx r[9], s[9];                                                                     // [3 e + a]
+    for (int e = 0; e < 3; e++) for (int a = 0; a < 3; a++) { const double *z = w + 2 * (T ? 3 * e + a : 3 * a + e); r[3 * e + a] = both(z[0]); s[3 * e + a] = alt(z[1]); }
+    for (int n = 0, l = 0; n < N / 3; n++) {
+        const Cx a = get(x), b = get(x + 2 * S), c = get(x + 4 * S), ia = swap(a), ib = swap(b), ic = swap(c);
+        Cx p = a * r[0], q = a * r[3], t = a * r[6];
+        p += ia * s[0]; q += ia * s[3]; t += ia * s[6];
+        p += b * r[1];  q += b * r[4];  t += b * r[7];
+        p += ib * s[1]; q += ib * s[4]; t += ib * s[7];
+        p += c * r[2];  q += c * r[5];  t += c * r[8];
+        p += ic * s[2]; q += ic * s[5]; t += ic * s[8];
+        if (ADD) { p += get(o); q += get(o + 2 * S); t += get(o + 4 * S); }
+        put(o, p); put(o + 2 * S, q); put(o + 4 * S, t);
+        const int d = ++l < S ? 2 : 4 * S + 2; if (l == S) l = 0;
+        o += d; x += d;
+    }
+}
+#define STRIDE(m, R) (m == R - 1 ? 1 : m == R - 2 ? 3 : m == R - 3 ? 9 : 27)
+template<int m> inline void slot(Ten &o, const Ten &x, const Mat &w) { contract<STRIDE(m, 4), 81, false, true>(o.v, x.v, w.v); }
+template<int m> inline void slotT(Ten &o, const Ten &x, const Mat &w) { contract<STRIDE(m, 4), 81, true, true>(o.v, x.v, w.v); }
+template<int m> inline void slot(Mat &o, const Mat &x, const Mat &w) { contract<STRIDE(m, 2), 9, false, true>(o.v, x.v, w.v); }
+template<int m> inline void slotT(Mat &o, const Mat &x, const Mat &w) { contract<STRIDE(m, 2), 9, true, true>(o.v, x.v, w.v); }
+template<int m> inline void setslot(Ten &o, const Ten &x, const Mat &w) { contract<STRIDE(m, 4), 81, false, false>(o.v, x.v, w.v); }
+template<int m> inline void setslotT(Ten &o, const Ten &x, const Mat &w) { contract<STRIDE(m, 4), 81, true, false>(o.v, x.v, w.v); }
+template<int m> inline void setslot(Mat &o, const Mat &x, const Mat &w) { contract<STRIDE(m, 2), 9, false, false>(o.v, x.v, w.v); }
+template<int m> inline void setslotT(Mat &o, const Mat &x, const Mat &w) { contract<STRIDE(m, 2), 9, true, false>(o.v, x.v, w.v); }
+// trace<i, j>(o, x, w): o[c, d] = sum_ab x[..a..b..] w[a, b], a and b in the positions i < j of x; traceT: w[b, a]; trace1: w = unit matrix
+template<int i, int j, bool T> static void trace_(Mat &o, const Ten &x, const Mat &w)
+{
+    const int c = i > 0 ? 0 : j > 1 ? 1 : 2, d = j < 3 ? 3 : i < 2 ? 2 : 1;
+    Cx r[9], s[9]; for (int k = 0; k < 9; k++) r[k] = s[k] = both(0.);
+    for (int a = 0; a < 3; a++) for (int b = 0; b < 3; b++) {
+        const int l = 2 * (T ? 3 * b + a : 3 * a + b); const Cx wr = both(w.v[l]), wi = both(w.v[l + 1]); const double *t = x.v + 2 * (a * STR[i] + b * STR[j]);
+        for (int p = 0; p < 3; p++) for (int q = 0; q < 3; q++) { const Cx z = get(t + 2 * (p * STR[c] + q * STR[d])); r[3 * p + q] += z * wr; s[3 * p + q] += z * wi; }
+    }
+    for (int k = 0; k < 9; k++) put(o.v + 2 * k, r[k] + swap(s[k]) * alt(1.));
+}
+template<int i, int j> static void trace1(Mat &o, const Ten &x)
+{
+    const int c = i > 0 ? 0 : j > 1 ? 1 : 2, d = j < 3 ? 3 : i < 2 ? 2 : 1, s = 2 * (STR[i] + STR[j]);
+    for (int p = 0; p < 3; p++) for (int q = 0; q < 3; q++) { const double *t = x.v + 2 * (p * STR[c] + q * STR[d]); put(o.v + 2 * (3 * p + q), get(t) + get(t + s) + get(t + 2 * s)); }
+}
+template<int i, int j> inline void trace(Mat &o, const Ten &x, const Mat &w) { trace_<i, j, false>(o, x, w); }
+template<int i, int j> inline void traceT(Mat &o, const Ten &x, const Mat &w) { trace_<i, j, true>(o, x, w); }
+template<bool T> static Num full_(const Mat &x, const Mat &w)
+{
+    Num n = {0., 0.};
+    for (int a = 0; a < 3; a++) for (int b = 0; b < 3; b++) {
+        const int k = 2 * (3 * a + b), l = T ? 2 * (3 * b + a) : k; n.r += x.v[k] * w.v[l] - x.v[k + 1] * w.v[l + 1]; n.i += x.v[k] * w.v[l + 1] + x.v[k + 1] * w.v[l];
+    }
+    return n;
+}
+inline Num full(const Mat &x, const Mat &w) { return full_<false>(x, w); }           // sum_ab x[a, b] w[a, b]
+inline Num fullT(const Mat &x, const Mat &w) { return full_<true>(x, w); }           // sum_ab x[a, b] w[b, a]
+inline Num full1(const Mat &x) { return Num{x.v[0] + x.v[8] + x.v[16], x.v[1] + x.v[9] + x.v[17]}; }
+static void transpose(Mat &o, const Mat &x) { for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) put(o.v + 2 * (3 * i + j), get(x.v + 2 * (3 * j + i))); }
+static void dagger(Mat &o, const Mat &x) { transpose(o, x); for (int k = 1; k < 18; k += 2) o.v[k] = -o.v[k]; }
+static void addz(Mat &o, double zr, double zi, const Mat &w)                         // o += (zr + i zi) w
+{
+    const Cx r = both(zr), s = alt(zi); for (int k = 0; k < 18; k += 2) { const Cx a = get(w.v + k); put(o.v + k, get(o.v + k) + (a * r + swap(a) * s)); }
+}
+static void addz1(Mat &o, double zr, double zi) { for (int k = 0; k < 18; k += 8) { o.v[k] += zr; o.v[k + 1] += zi; } }
+static void outer(Ten &o, const Mat &a, const Mat &b)                                // o[i j k l] += a[i j] b[k l]
+{
+    for (int i = 0; i < 9; i++) {
+        const Cx r = both(a.v[2 * i]), s = alt(a.v[2 * i + 1]); double *p = o.v + 18 * i;
+        for (int j = 0; j < 18; j += 2) { const Cx z = get(b.v + j); put(p + j, get(p + j) + (z * r + swap(z) * s)); }
+    }
+}
+static void outer1(Ten &o, const Mat &a)                                             // b = 1
+{
+    for (int i = 0; i < 9; i++) for (int j = 0; j < 9; j += 4) { double *p = o.v + 2 * (9 * i + j); put(p, get(p) + get(a.v + 2 * i)); }
+}
+static void outer1r(Ten &o, const Mat &b)                                            // a = 1
+{
+    for (int i = 0; i < 9; i += 4) for (int j = 0; j < 18; j++) o.v[18 * i + j] += b.v[j];
+}
+// permute<a, b, c, d>(o, x): o += x, where the indices 0, 1, 2, 3 of x are the indices a, b, c, d of o
+template<int a, int b, int c, int d> static void permute(Ten &o, const Ten &x)
+{
+    for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) for (int k = 0; k < 3; k++) for (int l = 0; l < 3; l++) {
+        double *p = o.v + 2 * (i * STR[a] + j * STR[b] + k * STR[c] + l * STR[d]); put(p, get(p) + get(x.v + 2 * (27 * i + 9 * j + 3 * k + l)));
+    }
+}
+
+// ---------------------------------------------------------------- layout of the array y (RGESolver::Init) and flavour symmetries
+struct Coef {
+    struct Comp { int re, im; double sign; };              // positions of the real and imaginary parts in y (im < 0: zero)
+    int rank, cls; std::vector<Comp> comp;                 // all the components
+    std::vector<int> indep, from; std::vector<double> sg;  // independent components; components to be added to each of them, and sign of the imaginary part
+    int size() const { return rank == 0 ? 1 : rank == 2 ? 9 : 81; }
+};
+struct Layout {
+    struct Sym { int p[4]; bool conj; };                   // C[i0 i1 i2 i3] = C[i_p0 i_p1 i_p2 i_p3] (complex conjugated)
+    std::vector<Coef> C; int n;
+    // cls as in RGESolver: 0 number, 1 general matrix, 2 hermitian, 5 general, 6, 7, 8 four-fermion with the symmetries of Cll, Clq1, Cee
+    static std::vector<Sym> symmetries(int cls)
+    {
+        std::vector<Sym> g(1, Sym{{0, 1, 2, 3}, false});
+        auto close = [&](Sym s) {
+            for (size_t k = 0; k < g.size(); k++) {
+                Sym t; t.conj = g[k].conj != s.conj; for (int i = 0; i < 4; i++) t.p[i] = g[k].p[s.p[i]];
+                bool is = false; for (auto &u : g) is |= u.conj == t.conj && std::equal(u.p, u.p + 4, t.p);
+                if (!is) g.push_back(t);
+            }
+        };
+        if (cls == 2 || cls > 5) close(Sym{{1, 0, 3, 2}, true});
+        for (int k = 0; k < 2; k++) { if (cls == 6 || cls == 8) close(Sym{{2, 3, 0, 1}, false}); if (cls == 8) close(Sym{{2, 1, 0, 3}, false}); }
+        return g;
+    }
+    void add(int cls)
+    {
+        Coef c; c.cls = cls; c.rank = cls == 0 ? 0 : cls < 3 ? 2 : 4; const int N = c.size(); c.comp.resize(N);
+        if (cls == 0) { c.comp[0] = Coef::Comp{n++, -1, 0.}; C.push_back(c); return; }
+        const std::vector<Sym> g = symmetries(cls); std::vector<int> rep(N), self(N, 0); std::vector<char> cj(N, 0); int nr = 0, ni = 0;
+        for (int k = 0; k < N; k++) {
+            int x[4] = {0, 0, 0, 0}; if (c.rank == 2) { x[0] = k / 3; x[1] = k % 3; } else for (int i = 0; i < 4; i++) x[i] = k / STR[i] % 3;
+            rep[k] = k;
+            for (auto &s : g) {
+                int q = 0; for (int i = 0; i < c.rank; i++) q = 3 * q + x[s.p[i]];
+                if (q == k && s.conj) self[k] = 1;
+                if (q < rep[k]) { rep[k] = q; cj[k] = s.conj; }
+            }
+            if (rep[k] == k) { c.indep.push_back(k); nr++; ni += !self[k]; }
+        }
+        int a = n, b = n + nr;
+        for (int k : c.indep) c.comp[k] = Coef::Comp{a++, self[k] ? -1 : b++, 1.};
+        for (int k = 0; k < N; k++) if (rep[k] != k) { c.comp[k] = c.comp[rep[k]]; if (cj[k]) c.comp[k].sign = -1.; }
+        n += nr + ni;
+        for (int k : c.indep) for (auto &s : g) { int q = 0; for (int i = 0; i < c.rank; i++) q = 3 * q + k / STR[s.p[i] + 4 - c.rank] % 3; c.from.push_back(q); c.sg.push_back(s.conj ? -1. : 1.); }
+        C.push_back(c);
+    }
+    Layout() : n(0) { for (const char *c = "@CLASSES@"; *c; c++) add(*c - '0'); if (n != 2558) throw std::logic_error("BetaFunction2Loop_NDR: wrong number of parameters"); }
+};
+static const Layout &layout() { static const Layout l; return l; }
+enum { @ENUM@ };                                           // coefficients in the order of y
+
+template<class X> static void load(X &a, const double *y, int c, bool conj)
+{
+    const Coef &C = layout().C[c]; const int N = C.size(); const double s = conj ? -1. : 1.;
+    for (int k = 0; k < N; k++) { const Coef::Comp &p = C.comp[k]; a.v[2 * k] = y[p.re]; a.v[2 * k + 1] = p.im < 0 ? 0. : s * p.sign * y[p.im]; }
+}
+// f (+)= sum of b over the symmetries of the coefficient
+template<class X> static void store(double *f, int c, const X &b, bool add = false)
+{
+    const Coef &C = layout().C[c]; const int g = (int)(C.from.size() / C.indep.size()); const int *q = C.from.data(); const double *s = C.sg.data();
+    for (int k : C.indep) {
+        double r = 0., i = 0.; for (int j = 0; j < g; j++, q++, s++) { r += b.v[2 * *q]; i += *s * b.v[2 * *q + 1]; }
+        const Coef::Comp &p = C.comp[k]; f[p.re] = r + (add ? f[p.re] : 0.); if (p.im >= 0) f[p.im] = i + (add ? f[p.im] : 0.);
+    }
+}
+
