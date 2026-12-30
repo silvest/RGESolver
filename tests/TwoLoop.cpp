@@ -169,25 +169,29 @@ void checkReadingPoint()
     }
 }
 
-// Separate orders: tree level + one loop is the one-loop running
-void checkOrders()
+// Separate orders: tree level + one loop is the one-loop running. Simplified order 2: the sum is the two-loop running
+void checkOrders(bool simplified)
 {
-    RGESolver s;
-    setPoint(s);
-    s.Evolve("Numeric", 10000., 91.2);
-    RGESolverOrders o;
+    RGESolver s, s2;
+    s2.SetLoopOrder(2);
+    for (RGESolver* p : {&s, &s2}) {
+        setPoint(*p);
+        p->Evolve("Numeric", 10000., 91.2);
+    }
+    RGESolverOrders o(simplified);
     setPoint(o);
     o.Evolve("Numeric", 10000., 91.2);
     const double tree = o.GetCoefficient(0, "CHG"), one = o.GetCoefficient(1, "CHG"), two = o.GetCoefficient(2, "CHG");
     check("order 0", tree / 1.e-8, 1., 1.e-12);
     check("orders 0 + 1", (tree + one) / 1.e-8, s.GetCoefficient("CHG") / 1.e-8, 1.e-10);
     check("sum of the orders", o.GetCoefficient(-1, "CHG") / 1.e-8, (tree + one + two) / 1.e-8, 1.e-12);
+    if (simplified) check("orders 0 + 1 + 2", (tree + one + two) / 1.e-8, s2.GetCoefficient("CHG") / 1.e-8, 1.e-10);
 }
 
-// Order 2 against a known value, the one of checkQuarkCurrents: sign and normalization of the numerical derivative
-void checkOrder2()
+// Order 2 against a known value, the one of checkQuarkCurrents: sign and normalization
+void checkOrder2(bool simplified)
 {
-    RGESolverOrders o;
+    RGESolverOrders o(simplified);
     setGauge(o, 0., 0., g3);
     o.SetCoefficient("CledqR", 1., 0, 1, 1, 2);
     o.Evolve("Approximate", 1000., 1000. * std::exp(1.));
@@ -195,9 +199,38 @@ void checkOrder2()
           -108. * std::pow(g3, 4), 1.e-8);
 }
 
+// The two definitions of the order 2 against the analytic solution, for CledqR with only g3. With a = g3^2/(16 pi^2) and t = log(mu):
+// dC/dt = (c0 a + c1 a^2) C, da/dt = -2 a^2 (b0 + b1 a). Strict: linear in b1 and c1. Simplified: complete solution minus that of one loop
+void checkDefinitions()
+{
+    constexpr double b0 = 7., b1 = 26., c0 = -8., c1 = -108.;
+    const double k = 16. * std::pow(std::acos(-1.), 2), a = g3 * g3 / k;
+    for (bool simplified : {true, false}) {
+        RGESolverOrders o(simplified);
+        o.Setepsrel(1.e-9);
+        setGauge(o, 0., 0., g3);
+        o.SetCoefficient("CledqR", 1., 0, 1, 1, 2);
+        o.Evolve("Numeric", 10000., 91.2);
+        const double x = a / (1. + 2. * b0 * a * std::log(91.2 / 10000.)); // one loop
+        const double U0 = std::pow(x / a, -c0 / (2. * b0));
+        const double y = std::pow(o.GetCoefficient(-1, "g3"), 2) / k; // two loops, if simplified
+        const double U = std::pow(y / a, -c0 / (2. * b0)) * std::pow((b0 + b1 * y) / (b0 + b1 * a), (c0 / b0 - c1 / b1) / 2.);
+        const double strict = -c0 * b1 / (2. * b0 * b0) * x * std::log(x / a) - (c1 / b0 - c0 * b1 / (b0 * b0)) / 2. * (x - a);
+        check("orders 0 + 1 of CledqR, analytic", o.GetCoefficient(0, "CledqR", 0, 1, 1, 2) + o.GetCoefficient(1, "CledqR", 0, 1, 1, 2), U0, 1.e-6);
+        check(std::string("order 2 of CledqR, analytic, ") + (simplified ? "simplified" : "strict"), o.GetCoefficient(2, "CledqR", 0, 1, 1, 2),
+              simplified ? U - U0 : U0 * strict, simplified ? 1.e-6 : 1.e-5); // strict: 5e-6 is the error of the numerical derivative
+    }
+    RGESolverOrders o, p(true);
+    for (RGESolverOrders* q : {&o, &p}) {
+        setPoint(*q);
+        q->Evolve("Numeric", 10000., 91.2);
+    }
+    check("simplified by default", o.GetCoefficient(2, "CHG") / 1.e-8, p.GetCoefficient(2, "CHG") / 1.e-8, 0.);
+}
+
 // The two setters do not change what the other one has given, in both call orders, before and after an evolution.
 // The one-loop matching is only for dimension-6 coefficients.
-void checkSetters()
+void checkSetters(bool simplified)
 {
     const auto refused = [](RGESolverOrders& o) {
         const double before = o.GetCoefficient(3, "g3");
@@ -210,7 +243,7 @@ void checkSetters()
     };
     for (bool evolved : {false, true})
         for (bool treeFirst : {false, true}) {
-            RGESolverOrders o;
+            RGESolverOrders o(simplified);
             o.GenerateSMInitialConditions(3000., "UP", "Numeric");
             refused(o);
             o.SetCoefficient("CHG", 1.e-8);
@@ -236,10 +269,10 @@ void checkSetters()
 // the same object. g3 changed: 1 after SetCoefficientOneLoop, 2 before it, 3 between two evolutions. Between two evolutions:
 // 4 SM parameters generated again, 5 a new one-loop matching, 6 the first one (only CHG, so that it does not run exactly as
 // the orders 0 + 1, with the coefficients generated in the first evolution).
-void checkMatching()
+void checkMatching(bool simplified)
 {
     const double C = 1.e-8;
-    RGESolverOrders o;
+    RGESolverOrders o(simplified);
     for (int set = 1; set <= 6; set++) {
         o.Reset();
         o.GenerateSMInitialConditions(10000., "UP", "Numeric");
@@ -281,12 +314,12 @@ void checkScheme()
 }
 
 // Changes between two evolutions: the orders 0 + 1, and the order 3, against RGESolver with C and with C + C1
-void checkChangesBetweenEvolutions()
+void checkChangesBetweenEvolutions(bool simplified)
 {
     const double C = 1.e-6, C1 = 1.e-8;
     const std::string changes[] = {"SetCoefficient of an SM parameter", "SetCoefficient", "GenerateSMInitialConditions", "Setepsrel"};
     for (int k = 0; k < 4; ++k) {
-        RGESolverOrders o;
+        RGESolverOrders o(simplified);
         o.GenerateSMInitialConditions(10000., "UP", "Numeric");
         o.SetCoefficient("CHG", C);
         o.SetCoefficient("CHB", 2. * C);
@@ -324,11 +357,14 @@ int main()
     checkQuarkCurrents();
     checkEvolution();
     checkReadingPoint();
-    checkOrders();
-    checkOrder2();
-    checkSetters();
-    checkMatching();
-    checkChangesBetweenEvolutions();
+    checkDefinitions();
+    for (bool simplified : {true, false}) { // definition of the order 2
+        checkOrders(simplified);
+        checkOrder2(simplified);
+        checkSetters(simplified);
+        checkMatching(simplified);
+        checkChangesBetweenEvolutions(simplified);
+    }
     checkScheme();
     return failures != 0;
 }

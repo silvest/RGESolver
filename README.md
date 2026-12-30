@@ -63,6 +63,10 @@ By default the running is done with the one-loop beta functions. `SetLoopOrder(2
 
 The class `RGESolverOrders` (header `RGESolverOrders.h`) returns the orders separately, with resummed logarithms: `GetCoefficient(n, name, ...)` with `n = 0` (tree level), `1` (one-loop running), `2` (two-loop running), `3` (one-loop matching, optional input given with `SetCoefficientOneLoop`) and `-1` (their sum). See `Examples/ExampleTwoLoop.cpp`. `SetCoefficient` keeps the one-loop matching and `SetCoefficientOneLoop` keeps the other orders, so that they can be called in any order, also between two evolutions. `SetCoefficientOneLoop` is only for dimension-6 coefficients: with any other parameter it throws `std::invalid_argument`.
 
+The order 2 has two definitions, chosen when the object is created. Both are complete at next-to-leading logarithm, also with the one-loop matching.
+- `RGESolverOrders O;` (simplified, default): the evolution with two loops minus the one with one loop. The orders 0 + 1 + 2 are the evolution of `RGESolver` with `SetLoopOrder(2)`, and `EvolveSMEFTOnly` uses the same stored matrices as `RGESolver`. The order 2 also contains terms beyond next-to-leading logarithm, those with more than one insertion of the two-loop beta functions.
+- `RGESolverOrders O(false);` (strict): only the terms linear in the two-loop beta functions, obtained numerically. It takes one evolution, or one stored matrix, more. Use it for a strict expansion by orders: products truncated by orders, or checks of the scheme independence, which in the simplified one has a remainder of higher order.
+
 The two-loop running gives a complete next-to-leading-logarithm result only together with the one-loop matching at the high scale and the one-loop corrections to the observables, in the same scheme.
 
 #### Limitations of the two-loop terms
@@ -110,8 +114,8 @@ uses an empty directory to check versioning and basis changes with synthetic mat
 `TwoLoop` compares two-loop terms with known results (gauge couplings, and the QCD
 running of scalar and tensor currents, the terms of the reading point), and the evolution with
 reference numbers; the one-loop ones are those of the version before the two-loop option.
-It also checks `RGESolverOrders`: the two-loop order against a known value, and the one-loop
-matching with changes before and after an evolution.
+It also checks `RGESolverOrders`: the two definitions of the two-loop order against the analytic
+solution of the QCD running of a scalar current, and the one-loop matching with changes before and after an evolution.
 
 `tools/TwoLoop_NDR/regenerate.sh` checks that the two-loop beta functions are reproduced from the
 ancillary file of the reference (Python 3, about half a minute).

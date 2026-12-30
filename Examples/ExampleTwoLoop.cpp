@@ -25,7 +25,9 @@ int main() {
                 << S.GetCoefficient("CHG") / C << std::endl;
     }
 
-    //Orders separated 
+    //Orders separated. Two-loop running: evolution with two loops minus 
+    //evolution with one loop. RGESolverOrders O(false) gives instead only 
+    //the terms linear in the two-loop beta functions 
     RGESolverOrders O;
     O.GenerateSMInitialConditions(Lambda, "UP", "Numeric");
     O.SetCoefficient("CHG", C);

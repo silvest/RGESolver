@@ -14,10 +14,17 @@
  * Same calls as RGESolver, without SetLoopOrder; the first argument of GetCoefficient is the order:
  *   0  tree level: coefficient at the initial scale, no running
  *   1  one-loop running: U0 C - C, all powers (alpha L)^n
- *   2  two-loop running: U1 C, linear in the two-loop beta functions, all terms alpha (alpha L)^n
+ *   2  two-loop running: U1 C, all terms alpha (alpha L)^n
  *   3  one-loop matching: U0 C1, only if C1 has been given with SetCoefficientOneLoop (0 otherwise)
  *  -1  sum of all of them
  * where C(mu) = (U0 + U1) C. The orders 2 and 3 are both next-to-leading logarithm.
+ *
+ * There are two definitions of U1, both complete at next-to-leading logarithm. The one of an object is chosen when it is created:
+ *   RGESolverOrders O;         simplified (default): U1 = U(two loops) - U(one loop), so that the orders 0 + 1 + 2 are the evolution
+ *                              of RGESolver with two loops. The order 2 also contains terms beyond next-to-leading logarithm, those
+ *                              with more than one insertion of the two-loop beta functions;
+ *   RGESolverOrders O(false);  strict: U1 = [U(+h) - U(-h)]/2h, where h is the factor of the two-loop terms. Only the terms linear in
+ *                              the two-loop beta functions, for a strict expansion by orders. One evolution more.
  *
  * There are two ways to give the coefficients at the initial scale:
  *   all together:  SetCoefficient (for instance in a fit). The two-loop running acts on the whole coefficient;
@@ -33,18 +40,19 @@
  * SetCoefficientOneLoop replaces the order 3 and keeps the others. An SM parameter has no matching of its own:
  * SetCoefficient replaces all its orders, and SetCoefficientOneLoop throws std::invalid_argument.
  *
- * U1 = [U(+h) - U(-h)]/2h, where h is the factor of the two-loop terms.
  * Call Reset before the next set of coefficients.
  */
 class RGESolverOrders {
 public:
 
-    RGESolverOrders()
+    /** @brief Definition of the order 2, simplified or strict: see the description of the class */
+    explicit RGESolverOrders(bool simplified = true) : solvers(simplified ? 3 : 4)
     {
-        for (int k = 2; k < 4; k++) {
-            S[k].SetLoopOrder(2);
-            S[k].twoLoopWeight = k == 2 ? h : -h;
-        }
+        S[2].SetLoopOrder(2);
+        if (simplified) return;
+        S[3].SetLoopOrder(2);
+        S[2].twoLoopWeight = h;
+        S[3].twoLoopWeight = -h;
     }
     RGESolverOrders(const RGESolverOrders&) = delete;
     RGESolverOrders& operator=(const RGESolverOrders&) = delete;
@@ -84,7 +92,7 @@ public:
      */
     template<class... A> void SetCoefficient(const std::string& name, double value, A... indices)
     {
-        for (auto& s : S) s.SetCoefficient(name, value, indices...);
+        ForEach([&](RGESolver& s) { s.SetCoefficient(name, value, indices...); });
         if (matching && !IsDimension6(name)) M->SetCoefficient(name, 0., indices...);
     }
 
@@ -121,7 +129,7 @@ public:
         S[0].GoToBasis(basis);
     }
 
-    /** @brief Evolution with stored matrices, three for each pair of scales: one loop, factor +h, factor -h */
+    /** @brief Evolution with stored matrices: those of RGESolver with one and two loops, or (strict) one loop, factor +h and factor -h */
     void EvolveSMEFTOnly(double muI, double muF)
     {
         Run([&](RGESolver& s) { s.EvolveSMEFTOnly(muI, muF); });
@@ -138,7 +146,8 @@ public:
         switch (order) {
             case 0: return S[0].GetCoefficient(a...);
             case 1: return S[1].GetCoefficient(a...) - S[0].GetCoefficient(a...);
-            case 2: return (S[2].GetCoefficient(a...) - S[3].GetCoefficient(a...)) / (2. * h);
+            case 2: return solvers == 3 ? S[2].GetCoefficient(a...) - S[1].GetCoefficient(a...)
+                                        : (S[2].GetCoefficient(a...) - S[3].GetCoefficient(a...)) / (2. * h);
             case 3: return matching ? M->GetCoefficient(a...) : 0.;
             case -1: return GetCoefficient(0, a...) + GetCoefficient(1, a...) + GetCoefficient(2, a...) + GetCoefficient(3, a...);
         }
@@ -151,7 +160,7 @@ private:
     /** @brief Applies f(solver) to the solvers of the orders 0 to 2. The order 3 does not change */
     template<class F> void ForEach(F f)
     {
-        for (auto& s : S) f(s);
+        for (int k = 0; k < solvers; k++) f(S[k]);
     }
 
     static bool IsDimension6(const std::string& name) { return name.compare(0, 1, "C") == 0; }
@@ -190,7 +199,7 @@ private:
             M->epsrel_ = S[1].epsrel_;
             M->epsabs_ = S[1].epsabs_;
         }
-        for (int k = 1; k < 4; k++) evolve(S[k]);
+        for (int k = 1; k < solvers; k++) evolve(S[k]);
         if (matching) {
             evolve(*M);
             AddToM(-1.);
@@ -198,7 +207,8 @@ private:
     }
 
     static constexpr double h = 0.1;
-    RGESolver S[4]; // coefficients at the initial scale; one loop; one loop + h * two loops; one loop - h * two loops
+    const int solvers; // in use: 3 simplified, 4 strict
+    RGESolver S[4]; // coefficients at the initial scale; one loop; two loops, or (strict) one loop + h * two loops; one loop - h * two loops
     std::unique_ptr<RGESolver> M; // order 3: one-loop matching
     bool matching = false; // M has an order 3
 };
