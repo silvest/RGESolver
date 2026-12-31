@@ -1,11 +1,12 @@
-# Two-loop beta functions: from the ancillary file to C++
+# Beta functions: from the ancillary file to C++
 
-These scripts write `Solver/src/BetaFunction2Loop_NDR.cpp`. From the root of the repository:
+These scripts write `Solver/src/BetaFunction.cpp` (one loop) and `Solver/src/BetaFunction2Loop_NDR.cpp` (two loops). From the root
+of the repository:
 
 ```sh
 tools/TwoLoop_NDR/regenerate.sh                               # downloads the ancillary file (9 MB) and compares
 tools/TwoLoop_NDR/regenerate.sh SMEFT_Beta_Functions.m        # the same with a file already downloaded
-tools/TwoLoop_NDR/regenerate.sh -w [SMEFT_Beta_Functions.m]   # writes the C++ file; "git diff" must show nothing
+tools/TwoLoop_NDR/regenerate.sh -w [SMEFT_Beta_Functions.m]   # writes the C++ files; "git diff" must show nothing
 ```
 
 They need only Python 3 (standard library), and take about half a minute. `KEEP=<folder>` also keeps the
@@ -37,10 +38,14 @@ Left out: the Weinberg operator and the theta terms, which `RGESolver` does not 
 | `step1_mainz.py` | basis of the paper (Mainz), with the conventions of `RGESolver` |
 | `step2_warsaw.py` | Warsaw basis, Appendix A of the paper |
 | `store.py` | writes and reads `warsaw.json.gz`, `warsaw.txt.gz` |
-| `make_beta2loop.py` | C++ formulas; `terms.py`, `reduction.py`, `shared_products.py` find the products used more than once, `tools.h.in` is the beginning of the C++ file |
+| `make_beta2loop.py` | C++ formulas, two loops or, with `--loop 1`, one loop; `terms.py`, `reduction.py`, `shared_products.py` find the products used more than once, `tools.h.in` is the beginning of the C++ files |
 | `algebra.py`, `names.py` | exact algebra with fractions; names and flavour symmetries |
 
 d x / d ln(mu) = beta1/(16 pi^2) + beta2/(16 pi^2)^2, linear in the dimension-6 coefficients.
+
+**One loop.** beta1 is read from the same file and translated in the same way. It is equal, up to rounding, to the formulas of
+arXiv:1308.2627, 1310.4838 and 1312.2014 written by hand, with symbols for NC and the hypercharges, in `tests/BetaFunctionReference.cpp`
+(the previous `BetaFunction.cpp`); `tests/OneLoopReference.cpp` compares the two versions. The choices of scheme and the open questions below are only about beta2. To change a formula, change the scripts and not the C++ files.
 
 ## Conventions
 

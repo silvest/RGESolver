@@ -1,6 +1,7 @@
-"""warsaw.json.gz -> BetaFunction2Loop_NDR.cpp: two-loop beta functions as explicit C++ formulas"""
+"""warsaw.json.gz -> BetaFunction2Loop_NDR.cpp or, with --loop 1, BetaFunction.cpp: beta functions as explicit C++ formulas"""
 import os,sys,argparse,re
-ap=argparse.ArgumentParser(); ap.add_argument('-o',default='BetaFunction2Loop_NDR.cpp'); ap.add_argument('--loop',type=int,default=2); ap.add_argument('--rounds',type=int,default=150); ap.add_argument('--seed',type=int,default=0); A_=ap.parse_args()
+ap=argparse.ArgumentParser(); ap.add_argument('-o'); ap.add_argument('--loop',type=int,choices=(1,2),default=2); ap.add_argument('--rounds',type=int,default=150); ap.add_argument('--seed',type=int,default=0); A_=ap.parse_args()
+ONE=A_.loop==1; FILE='BetaFunction' if ONE else 'BetaFunction2Loop_NDR'; A_.o=A_.o or FILE+'.cpp'
 from shared_products import *
 HERE=os.path.dirname(os.path.abspath(__file__))
 CLS={}; ORDER=[]
@@ -188,7 +189,7 @@ pw=set();
 for f in FUN:
     m=re.search(r'const double (.*);',f)
     if m: pw|={x.split(' = ')[0] for x in m.group(1).split(', ')}
-powers=sorted(v for v in pw if re.match(r'(g1|g2|g3|lambda|mh2|xdip|pdfY)(_\d+)?$',v)); base=['g1','g2','g3','lambda','mh2','xdip','pdfY']; c0=sorted(v for v in pw if v[0]=='C'); trs=sorted(TRW,key=lambda w:(len(w),w))
+powers=sorted(v for v in pw if re.match(r'(g1|g2|g3|lambda|mh2|xdip|pdfY)(_\d+)?$',v)); base=['g1','g2','g3','lambda','mh2']+['xdip','pdfY']*(not ONE); c0=sorted(v for v in pw if v[0]=='C'); trs=sorted(TRW,key=lambda w:(len(w),w))
 P=base+[p for p in powers if p not in base]
 wrap=lambda xs,ind,sep=', ':(',\n'+ind).join(sep.join(xs[i:i+12]) for i in range(0,len(xs),12))
 o[-1]+=wrap(P+['tr_'+w for w in trs]+c0,'        ')+'; } c;'
@@ -196,7 +197,7 @@ o.append('    Mat one, '+wrap(sorted('uUdDeE')+long_+[w+'_T' for w in sorted(WT)
 c2=[k for k in USED if RK[CLS[k[0]]]==2]; c4=[k for k in USED if RK[CLS[k[0]]]==4]; key=lambda k:(ORDER.index(k[0]),k[1])
 o.append('    Mat '+wrap([k[0]+'_c'*k[1] for k in sorted(c2,key=key)]+list(MEM_M)+list(MEM_X),'        ')+';')
 o.append('    Ten '+wrap([k[0]+'_c'*k[1] for k in sorted(c4,key=key)]+list(MEM_T),'        ')+';'); o.append('    Num '+wrap(list(MEM_N),'        ')+';\n')
-b=['void setSM(const double *y, double xdip, double pdfY)                                       // couplings, products of Yukawa matrices and traces','{','    c.g2 = y[0]; c.g1 = y[1]; c.g3 = y[2]; c.lambda = y[3]; c.mh2 = y[4]; c.xdip = xdip; c.pdfY = pdfY;']
+b=['void setSM(const double *y%s //'%(')'.ljust(65) if ONE else ', double xdip, double pdfY)'.ljust(65))+' couplings, products of Yukawa matrices and traces','{','    c.g2 = y[0]; c.g1 = y[1]; c.g3 = y[2]; c.lambda = y[3]; c.mh2 = y[4];'+' c.xdip = xdip; c.pdfY = pdfY;'*(not ONE)]
 for p in powers:
     if '_' in p: v,q=p.split('_'); q=int(q); b.append('    c.%s = %s;'%(p,'*'.join(['c.'+v]*q)))
 b.append('    zero(one); one.v[0] = one.v[8] = one.v[16] = 1.;')
@@ -227,6 +228,39 @@ void beta2SM(const double *y, double *f, double pdfY) { Work &w = work(); w.setS
 
 }
 '''
-h=open(HERE+'/tools.h.in').read().replace('@CLASSES@',''.join(str(CLS[n]) for n in ORDER)).replace('@ENUM@',', '.join('i'+n for n in ORDER))
+if ONE: end='''
+// ----------------------------------------------------------------
+static Work &work() { static thread_local std::vector<Work> w(1); return w[0]; }           // one per thread
+
+} // namespace beta1loop
+
+int RGESolver::func(double logmu, const double y[], double f[], void* params)
+{
+    //the parameter SMEFTinSMbeta governs the inclusion of SMEFT effects in the running of SM parameters.
+    const bool SMEFTinSMbeta = *(bool *)params;
+    beta1loop::Work &w = beta1loop::work();
+    w.setSM(y);
+    w.setC(y);
+    w.betaSM(f);
+    if (SMEFTinSMbeta) w.betaSM_dim6(f);
+    w.betaC(f);
+    const double loop_factor = 1. / (16. * M_PI * M_PI);
+    for (int i = 0; i < NX; i++) f[i] *= loop_factor;
+    return GSL_SUCCESS;
+}
+'''
+head='''// BetaFunction.cpp: one-loop beta functions of the SMEFT in the Warsaw basis (RGESolver::func).
+// Source: arXiv:2601.19974 (Born, Fuentes-Martin, Thomsen), translated to the Warsaw basis and to the conventions of RGESolver.
+// Equal to the formulas of 1308.2627, 1310.4838 and 1312.2014, written by hand in tests/BetaFunctionReference.cpp; tests/OneLoopReference.cpp compares them.
+// Numbers instead of symbols, as in the source: NC = 3, Yh = 1/2, Yq = 1/6, Yu = 2/3, Yd = -1/3, Yl = -1/2, Ye = -1; for example (Yq + Yu) g1 = 5/6 g1.
+// Written by tools/TwoLoop_NDR/regenerate.sh from the ancillary file of version 2. Do not edit the formulas by hand.
+// The sums are sum_a C[.. a ..] M[a, r] or, with x after the name of the matrix M, sum_a M[r, a] C[.. a ..]. In C_tr231, M = 1.
+''' if ONE else '''// BetaFunction2Loop_NDR.cpp: two-loop beta functions of the SMEFT in the Warsaw basis, conventions and array layout of RGESolver::func.
+// Source: arXiv:2601.19974 (Born, Fuentes-Martin, Thomsen), translated to the Warsaw basis and to the conventions of RGESolver.
+// Written by tools/TwoLoop_NDR/regenerate.sh from the ancillary file of version 2. Do not edit the formulas by hand.
+// The scheme choices and the open questions about the source are in tools/TwoLoop_NDR/README.md.
+'''
+h=open(HERE+'/tools.h.in').read().replace('@HEAD@',head).replace('@FACTOR@','16 pi^2' if ONE else '(16 pi^2)^2').replace('@NAMESPACE@','beta1loop' if ONE else 'beta2loop_NDR').replace('@FILE@',FILE)
+h=h.replace('@CLASSES@',''.join(str(CLS[n]) for n in ORDER)).replace('@ENUM@',', '.join('i'+n for n in ORDER))
 s=h+'// ---------------------------------------------------------------- the beta functions\n'+'\n'.join(o)+end
 open(A_.o,'w').write(s); print('%s: %d bytes, %d lines; tensor products %s, matrix products %s; missing: %s'%(A_.o,len(s),s.count('\n'),BT.info,BM.info,zeroed))

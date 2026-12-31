@@ -1,8 +1,4 @@
-// BetaFunction2Loop_NDR.cpp: two-loop beta functions of the SMEFT in the Warsaw basis, conventions and array layout of RGESolver::func.
-// Source: arXiv:2601.19974 (Born, Fuentes-Martin, Thomsen), translated to the Warsaw basis and to the conventions of RGESolver.
-// Written by tools/TwoLoop_NDR/regenerate.sh from the ancillary file of version 2. Do not edit the formulas by hand.
-// The scheme choices and the open questions about the source are in tools/TwoLoop_NDR/README.md.
-//
+@HEAD@//
 // Notation
 //   u, d, e          Yukawa matrices Yu, Yd, Ye;  U, D, E  their hermitian conjugates;  Uud = Yu^+ Yu Yd, ...;  one = unit matrix
 //   tr_uU, ...       traces;  g1_2 = g1^2, ...;  mh2 = 2 lambda v^2
@@ -10,14 +6,14 @@
 //   C_pUu_rd         coefficient C (indices p r s t) with its index p contracted with Yu^+ Yu and its index r with Yd
 //   C_tr23dD         coefficient C with its indices 2, 3 (counted from 0) contracted with Yd Yd^+: matrix in the two other indices
 //   n_...            the same with all indices contracted: complex number
-// Each function beta_X() writes dX/dln(mu) * (16 pi^2)^2. Terms related by hermitian conjugation or by the flavour symmetry of X are written once
+// Each function beta_X() writes dX/dln(mu) * @FACTOR@. Terms related by hermitian conjugation or by the flavour symmetry of X are written once
 // and added by store(): numbers and hermitian coefficients + h.c.; Cll, Cqq1, Cqq3, Cuu, Cdd + (pr <-> st) + h.c.; Cee also (p <-> s).
 #include <vector>
 #include <algorithm>
 #include <stdexcept>
 #include <cstring>
 
-namespace beta2loop_NDR {
+namespace @NAMESPACE@ {
 
 struct Num { double r, i; };
 struct Mat { double v[18]; double operator[](int k) const { return v[k]; } };        // [i j] = 3 i + j
@@ -182,7 +178,7 @@ struct Layout {
         for (int k : c.indep) for (auto &s : g) { int q = 0; for (int i = 0; i < c.rank; i++) q = 3 * q + k / STR[s.p[i] + 4 - c.rank] % 3; c.from.push_back(q); c.sg.push_back(s.conj ? -1. : 1.); }
         C.push_back(c);
     }
-    Layout() : n(0) { for (const char *c = "@CLASSES@"; *c; c++) add(*c - '0'); if (n != 2558) throw std::logic_error("BetaFunction2Loop_NDR: wrong number of parameters"); }
+    Layout() : n(0) { for (const char *c = "@CLASSES@"; *c; c++) add(*c - '0'); if (n != 2558) throw std::logic_error("@FILE@: wrong number of parameters"); }
 };
 static const Layout &layout() { static const Layout l; return l; }
 enum { @ENUM@ };                                           // coefficients in the order of y

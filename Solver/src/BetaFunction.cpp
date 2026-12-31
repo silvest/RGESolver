@@ -1,7005 +1,1990 @@
+// BetaFunction.cpp: one-loop beta functions of the SMEFT in the Warsaw basis (RGESolver::func).
+// Source: arXiv:2601.19974 (Born, Fuentes-Martin, Thomsen), translated to the Warsaw basis and to the conventions of RGESolver.
+// Equal to the formulas of 1308.2627, 1310.4838 and 1312.2014, written by hand in tests/BetaFunctionReference.cpp; tests/OneLoopReference.cpp compares them.
+// Numbers instead of symbols, as in the source: NC = 3, Yh = 1/2, Yq = 1/6, Yu = 2/3, Yd = -1/3, Yl = -1/2, Ye = -1; for example (Yq + Yu) g1 = 5/6 g1.
+// Written by tools/TwoLoop_NDR/regenerate.sh from the ancillary file of version 2. Do not edit the formulas by hand.
+// The sums are sum_a C[.. a ..] M[a, r] or, with x after the name of the matrix M, sum_a M[r, a] C[.. a ..]. In C_tr231, M = 1.
+//
+// Notation
+//   u, d, e          Yukawa matrices Yu, Yd, Ye;  U, D, E  their hermitian conjugates;  Uud = Yu^+ Yu Yd, ...;  one = unit matrix
+//   tr_uU, ...       traces;  g1_2 = g1^2, ...;  mh2 = 2 lambda v^2
+//   C_c              complex conjugate of the coefficient C;   X_T  transpose of the matrix X
+//   C_pUu_rd         coefficient C (indices p r s t) with its index p contracted with Yu^+ Yu and its index r with Yd
+//   C_tr23dD         coefficient C with its indices 2, 3 (counted from 0) contracted with Yd Yd^+: matrix in the two other indices
+//   n_...            the same with all indices contracted: complex number
+// Each function beta_X() writes dX/dln(mu) * 16 pi^2. Terms related by hermitian conjugation or by the flavour symmetry of X are written once
+// and added by store(): numbers and hermitian coefficients + h.c.; Cll, Cqq1, Cqq3, Cuu, Cdd + (pr <-> st) + h.c.; Cee also (p <-> s).
+#include <vector>
+#include <algorithm>
+#include <stdexcept>
+#include <cstring>
 
+namespace beta1loop {
 
-int RGESolver::func(double logmu, const double y[], double f[], void* params) {
-    int i, j, a, b, l, k, d, w, count, v;
-    int p, r, s, t;
-    double loop_factor = 1.
-            / (16. * M_PI * M_PI); 
+struct Num { double r, i; };
+struct Mat { double v[18]; double operator[](int k) const { return v[k]; } };        // [i j] = 3 i + j
+struct Ten { double v[162]; double operator[](int k) const { return v[k]; } };       // [i j k l] = 27 i + 9 j + 3 k + l
+
+// A = EXPR, A += EXPR, A += i EXPR for all the elements k of a matrix (M) or of a tensor (T)
+#define SETM(A, EXPR) { double *__restrict a_ = (A).v; for (int k = 0; k < 18; k++) a_[k] = EXPR; }
+#define ADDM(A, EXPR) { double *__restrict a_ = (A).v; for (int k = 0; k < 18; k++) a_[k] += EXPR; }
+#define ADDIM(A, EXPR) { Mat b_; SETM(b_, EXPR) for (int k = 0; k < 18; k += 2) { (A).v[k] -= b_.v[k + 1]; (A).v[k + 1] += b_.v[k]; } }
+#define SETT(A, EXPR) { double *__restrict a_ = (A).v; for (int k = 0; k < 162; k++) a_[k] = EXPR; }
+#define ADDT(A, EXPR) { double *__restrict a_ = (A).v; for (int k = 0; k < 162; k++) a_[k] += EXPR; }
+#define ADDIT(A, EXPR) { Ten b_; SETT(b_, EXPR) for (int k = 0; k < 162; k += 2) { (A).v[k] -= b_.v[k + 1]; (A).v[k + 1] += b_.v[k]; } }
+template<class X> inline void zero(X &a) { std::fill(a.v, a.v + sizeof(a.v) / sizeof(double), 0.); }
+
+static const int STR[4] = {27, 9, 3, 1};
+
+// one complex number as a vector of two doubles (extension of gcc and clang); z w = z Re(w) + swap(z) (-Im(w), Im(w))
+typedef double Cx __attribute__((vector_size(16)));
+inline Cx get(const double *p) { Cx a; std::memcpy(&a, p, 16); return a; }
+inline void put(double *p, Cx a) { std::memcpy(p, &a, 16); }
+inline Cx both(double a) { const Cx b = {a, a}; return b; }
+inline Cx alt(double a) { const Cx b = {-a, a}; return b; }
+#if defined(__clang__)
+inline Cx swap(Cx a) { return __builtin_shufflevector(a, a, 1, 0); }
+#else
+inline Cx swap(Cx a) { typedef long long Ix __attribute__((vector_size(16))); const Ix m = {1, 0}; return __builtin_shuffle(a, m); }
+#endif
+
+// slot<m>(o, x, w): o += x with its index m contracted with the matrix w: sum_a x[..a..] w[a, m]; slotT<m>: sum_a w[m, a] x[..a..]
+// (for matrices slot<0>: w^T x, slotT<0>: w x, slot<1>: x w, slotT<1>: x w^T). setslot: o = ...
+// S = stride of the index m, N = number of elements, T = transposed w, ADD = add to o
+template<int S, int N, bool T, bool ADD> static void contract(double *o, const double *x, const double *w)
+{
+    Cx r[9], s[9];                                                                     // [3 e + a]
+    for (int e = 0; e < 3; e++) for (int a = 0; a < 3; a++) { const double *z = w + 2 * (T ? 3 * e + a : 3 * a + e); r[3 * e + a] = both(z[0]); s[3 * e + a] = alt(z[1]); }
+    for (int n = 0, l = 0; n < N / 3; n++) {
+        const Cx a = get(x), b = get(x + 2 * S), c = get(x + 4 * S), ia = swap(a), ib = swap(b), ic = swap(c);
+        Cx p = a * r[0], q = a * r[3], t = a * r[6];
+        p += ia * s[0]; q += ia * s[3]; t += ia * s[6];
+        p += b * r[1];  q += b * r[4];  t += b * r[7];
+        p += ib * s[1]; q += ib * s[4]; t += ib * s[7];
+        p += c * r[2];  q += c * r[5];  t += c * r[8];
+        p += ic * s[2]; q += ic * s[5]; t += ic * s[8];
+        if (ADD) { p += get(o); q += get(o + 2 * S); t += get(o + 4 * S); }
+        put(o, p); put(o + 2 * S, q); put(o + 4 * S, t);
+        const int d = ++l < S ? 2 : 4 * S + 2; if (l == S) l = 0;
+        o += d; x += d;
+    }
+}
+#define STRIDE(m, R) (m == R - 1 ? 1 : m == R - 2 ? 3 : m == R - 3 ? 9 : 27)
+template<int m> inline void slot(Ten &o, const Ten &x, const Mat &w) { contract<STRIDE(m, 4), 81, false, true>(o.v, x.v, w.v); }
+template<int m> inline void slotT(Ten &o, const Ten &x, const Mat &w) { contract<STRIDE(m, 4), 81, true, true>(o.v, x.v, w.v); }
+template<int m> inline void slot(Mat &o, const Mat &x, const Mat &w) { contract<STRIDE(m, 2), 9, false, true>(o.v, x.v, w.v); }
+template<int m> inline void slotT(Mat &o, const Mat &x, const Mat &w) { contract<STRIDE(m, 2), 9, true, true>(o.v, x.v, w.v); }
+template<int m> inline void setslot(Ten &o, const Ten &x, const Mat &w) { contract<STRIDE(m, 4), 81, false, false>(o.v, x.v, w.v); }
+template<int m> inline void setslotT(Ten &o, const Ten &x, const Mat &w) { contract<STRIDE(m, 4), 81, true, false>(o.v, x.v, w.v); }
+template<int m> inline void setslot(Mat &o, const Mat &x, const Mat &w) { contract<STRIDE(m, 2), 9, false, false>(o.v, x.v, w.v); }
+template<int m> inline void setslotT(Mat &o, const Mat &x, const Mat &w) { contract<STRIDE(m, 2), 9, true, false>(o.v, x.v, w.v); }
+// trace<i, j>(o, x, w): o[c, d] = sum_ab x[..a..b..] w[a, b], a and b in the positions i < j of x; traceT: w[b, a]; trace1: w = unit matrix
+template<int i, int j, bool T> static void trace_(Mat &o, const Ten &x, const Mat &w)
+{
+    const int c = i > 0 ? 0 : j > 1 ? 1 : 2, d = j < 3 ? 3 : i < 2 ? 2 : 1;
+    Cx r[9], s[9]; for (int k = 0; k < 9; k++) r[k] = s[k] = both(0.);
+    for (int a = 0; a < 3; a++) for (int b = 0; b < 3; b++) {
+        const int l = 2 * (T ? 3 * b + a : 3 * a + b); const Cx wr = both(w.v[l]), wi = both(w.v[l + 1]); const double *t = x.v + 2 * (a * STR[i] + b * STR[j]);
+        for (int p = 0; p < 3; p++) for (int q = 0; q < 3; q++) { const Cx z = get(t + 2 * (p * STR[c] + q * STR[d])); r[3 * p + q] += z * wr; s[3 * p + q] += z * wi; }
+    }
+    for (int k = 0; k < 9; k++) put(o.v + 2 * k, r[k] + swap(s[k]) * alt(1.));
+}
+template<int i, int j> static void trace1(Mat &o, const Ten &x)
+{
+    const int c = i > 0 ? 0 : j > 1 ? 1 : 2, d = j < 3 ? 3 : i < 2 ? 2 : 1, s = 2 * (STR[i] + STR[j]);
+    for (int p = 0; p < 3; p++) for (int q = 0; q < 3; q++) { const double *t = x.v + 2 * (p * STR[c] + q * STR[d]); put(o.v + 2 * (3 * p + q), get(t) + get(t + s) + get(t + 2 * s)); }
+}
+template<int i, int j> inline void trace(Mat &o, const Ten &x, const Mat &w) { trace_<i, j, false>(o, x, w); }
+template<int i, int j> inline void traceT(Mat &o, const Ten &x, const Mat &w) { trace_<i, j, true>(o, x, w); }
+template<bool T> static Num full_(const Mat &x, const Mat &w)
+{
+    Num n = {0., 0.};
+    for (int a = 0; a < 3; a++) for (int b = 0; b < 3; b++) {
+        const int k = 2 * (3 * a + b), l = T ? 2 * (3 * b + a) : k; n.r += x.v[k] * w.v[l] - x.v[k + 1] * w.v[l + 1]; n.i += x.v[k] * w.v[l + 1] + x.v[k + 1] * w.v[l];
+    }
+    return n;
+}
+inline Num full(const Mat &x, const Mat &w) { return full_<false>(x, w); }           // sum_ab x[a, b] w[a, b]
+inline Num fullT(const Mat &x, const Mat &w) { return full_<true>(x, w); }           // sum_ab x[a, b] w[b, a]
+inline Num full1(const Mat &x) { return Num{x.v[0] + x.v[8] + x.v[16], x.v[1] + x.v[9] + x.v[17]}; }
+static void transpose(Mat &o, const Mat &x) { for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) put(o.v + 2 * (3 * i + j), get(x.v + 2 * (3 * j + i))); }
+static void dagger(Mat &o, const Mat &x) { transpose(o, x); for (int k = 1; k < 18; k += 2) o.v[k] = -o.v[k]; }
+static void addz(Mat &o, double zr, double zi, const Mat &w)                         // o += (zr + i zi) w
+{
+    const Cx r = both(zr), s = alt(zi); for (int k = 0; k < 18; k += 2) { const Cx a = get(w.v + k); put(o.v + k, get(o.v + k) + (a * r + swap(a) * s)); }
+}
+static void addz1(Mat &o, double zr, double zi) { for (int k = 0; k < 18; k += 8) { o.v[k] += zr; o.v[k + 1] += zi; } }
+static void outer(Ten &o, const Mat &a, const Mat &b)                                // o[i j k l] += a[i j] b[k l]
+{
+    for (int i = 0; i < 9; i++) {
+        const Cx r = both(a.v[2 * i]), s = alt(a.v[2 * i + 1]); double *p = o.v + 18 * i;
+        for (int j = 0; j < 18; j += 2) { const Cx z = get(b.v + j); put(p + j, get(p + j) + (z * r + swap(z) * s)); }
+    }
+}
+static void outer1(Ten &o, const Mat &a)                                             // b = 1
+{
+    for (int i = 0; i < 9; i++) for (int j = 0; j < 9; j += 4) { double *p = o.v + 2 * (9 * i + j); put(p, get(p) + get(a.v + 2 * i)); }
+}
+static void outer1r(Ten &o, const Mat &b)                                            // a = 1
+{
+    for (int i = 0; i < 9; i += 4) for (int j = 0; j < 18; j++) o.v[18 * i + j] += b.v[j];
+}
+// permute<a, b, c, d>(o, x): o += x, where the indices 0, 1, 2, 3 of x are the indices a, b, c, d of o
+template<int a, int b, int c, int d> static void permute(Ten &o, const Ten &x)
+{
+    for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) for (int k = 0; k < 3; k++) for (int l = 0; l < 3; l++) {
+        double *p = o.v + 2 * (i * STR[a] + j * STR[b] + k * STR[c] + l * STR[d]); put(p, get(p) + get(x.v + 2 * (27 * i + 9 * j + 3 * k + l)));
+    }
+}
+
+// ---------------------------------------------------------------- layout of the array y (RGESolver::Init) and flavour symmetries
+struct Coef {
+    struct Comp { int re, im; double sign; };              // positions of the real and imaginary parts in y (im < 0: zero)
+    int rank, cls; std::vector<Comp> comp;                 // all the components
+    std::vector<int> indep, from; std::vector<double> sg;  // independent components; components to be added to each of them, and sign of the imaginary part
+    int size() const { return rank == 0 ? 1 : rank == 2 ? 9 : 81; }
+};
+struct Layout {
+    struct Sym { int p[4]; bool conj; };                   // C[i0 i1 i2 i3] = C[i_p0 i_p1 i_p2 i_p3] (complex conjugated)
+    std::vector<Coef> C; int n;
+    // cls as in RGESolver: 0 number, 1 general matrix, 2 hermitian, 5 general, 6, 7, 8 four-fermion with the symmetries of Cll, Clq1, Cee
+    static std::vector<Sym> symmetries(int cls)
+    {
+        std::vector<Sym> g(1, Sym{{0, 1, 2, 3}, false});
+        auto close = [&](Sym s) {
+            for (size_t k = 0; k < g.size(); k++) {
+                Sym t; t.conj = g[k].conj != s.conj; for (int i = 0; i < 4; i++) t.p[i] = g[k].p[s.p[i]];
+                bool is = false; for (auto &u : g) is |= u.conj == t.conj && std::equal(u.p, u.p + 4, t.p);
+                if (!is) g.push_back(t);
+            }
+        };
+        if (cls == 2 || cls > 5) close(Sym{{1, 0, 3, 2}, true});
+        for (int k = 0; k < 2; k++) { if (cls == 6 || cls == 8) close(Sym{{2, 3, 0, 1}, false}); if (cls == 8) close(Sym{{2, 1, 0, 3}, false}); }
+        return g;
+    }
+    void add(int cls)
+    {
+        Coef c; c.cls = cls; c.rank = cls == 0 ? 0 : cls < 3 ? 2 : 4; const int N = c.size(); c.comp.resize(N);
+        if (cls == 0) { c.comp[0] = Coef::Comp{n++, -1, 0.}; C.push_back(c); return; }
+        const std::vector<Sym> g = symmetries(cls); std::vector<int> rep(N), self(N, 0); std::vector<char> cj(N, 0); int nr = 0, ni = 0;
+        for (int k = 0; k < N; k++) {
+            int x[4] = {0, 0, 0, 0}; if (c.rank == 2) { x[0] = k / 3; x[1] = k % 3; } else for (int i = 0; i < 4; i++) x[i] = k / STR[i] % 3;
+            rep[k] = k;
+            for (auto &s : g) {
+                int q = 0; for (int i = 0; i < c.rank; i++) q = 3 * q + x[s.p[i]];
+                if (q == k && s.conj) self[k] = 1;
+                if (q < rep[k]) { rep[k] = q; cj[k] = s.conj; }
+            }
+            if (rep[k] == k) { c.indep.push_back(k); nr++; ni += !self[k]; }
+        }
+        int a = n, b = n + nr;
+        for (int k : c.indep) c.comp[k] = Coef::Comp{a++, self[k] ? -1 : b++, 1.};
+        for (int k = 0; k < N; k++) if (rep[k] != k) { c.comp[k] = c.comp[rep[k]]; if (cj[k]) c.comp[k].sign = -1.; }
+        n += nr + ni;
+        for (int k : c.indep) for (auto &s : g) { int q = 0; for (int i = 0; i < c.rank; i++) q = 3 * q + k / STR[s.p[i] + 4 - c.rank] % 3; c.from.push_back(q); c.sg.push_back(s.conj ? -1. : 1.); }
+        C.push_back(c);
+    }
+    Layout() : n(0) { for (const char *c = "0000011100000000000000011111111111222222216667786677777777777755555"; *c; c++) add(*c - '0'); if (n != 2558) throw std::logic_error("BetaFunction: wrong number of parameters"); }
+};
+static const Layout &layout() { static const Layout l; return l; }
+enum { ig2, ig1, ig3, ilambda, imh2, iYu, iYd, iYe, iCG, iCGtilde, iCW, iCWtilde, iCH, iCHbox, iCHD, iCHG, iCHB, iCHW, iCHWB, iCHGtilde, iCHBtilde, iCHWtilde, iCHWtildeB, iCuH, iCdH, iCeH, iCeW, iCeB, iCuG, iCuW, iCuB, iCdG, iCdW, iCdB, iCHl1, iCHl3, iCHe, iCHq1, iCHq3, iCHu, iCHd, iCHud, iCll, iCqq1, iCqq3, iClq1, iClq3, iCee, iCuu, iCdd, iCeu, iCed, iCud1, iCud8, iCle, iClu, iCld, iCqe, iCqu1, iCqu8, iCqd1, iCqd8, iCledq, iCquqd1, iCquqd8, iClequ1, iClequ3 };                                           // coefficients in the order of y
+
+template<class X> static void load(X &a, const double *y, int c, bool conj)
+{
+    const Coef &C = layout().C[c]; const int N = C.size(); const double s = conj ? -1. : 1.;
+    for (int k = 0; k < N; k++) { const Coef::Comp &p = C.comp[k]; a.v[2 * k] = y[p.re]; a.v[2 * k + 1] = p.im < 0 ? 0. : s * p.sign * y[p.im]; }
+}
+// f (+)= sum of b over the symmetries of the coefficient
+template<class X> static void store(double *f, int c, const X &b, bool add = false)
+{
+    const Coef &C = layout().C[c]; const int g = (int)(C.from.size() / C.indep.size()); const int *q = C.from.data(); const double *s = C.sg.data();
+    for (int k : C.indep) {
+        double r = 0., i = 0.; for (int j = 0; j < g; j++, q++, s++) { r += b.v[2 * *q]; i += *s * b.v[2 * *q + 1]; }
+        const Coef::Comp &p = C.comp[k]; f[p.re] = r + (add ? f[p.re] : 0.); if (p.im >= 0) f[p.im] = i + (add ? f[p.im] : 0.);
+    }
+}
+
+// ---------------------------------------------------------------- the beta functions
+struct Work {
+    struct { double g1, g2, g3, lambda, mh2, g1_2, g1_3, g1_4, g2_2, g2_3, g2_4, g3_2,
+        g3_3, lambda_2, mh2_2, tr_dD, tr_eE, tr_uU, tr_dDdD, tr_eEeE, tr_uUuU, CG, CGtilde, CH,
+        CHB, CHBtilde, CHD, CHG, CHGtilde, CHW, CHWB, CHWtilde, CHWtildeB, CHbox, CW, CWtilde; } c;
+    Mat one, D, E, U, d, e, u, Dd, Ee, Uu, dD, dU, eE,
+        uD, uU, DdD, DdU, EeE, UuD, UuU, dDd, dUu, eEe, uDd, uUu,
+        dDdD, eEeE, uUuU, U_T, d_T, dU_T, e_T, u_T;
+    Mat CuH, CuH_c, CdH, CdH_c, CeH, CeH_c, CeW, CeB, CuG, CuW, CuB, CdG,
+        CdW, CdB, CHl1, CHl3, CHe, CHq1, CHq3, CHu, CHd, CHud, CHud_c, CuH_c_T,
+        Clequ1_c_tr01E, Clequ1_c_tr01E_T, Cqu1_tr03ux, Cqu1_tr03ux_T, Cqu8_tr03ux, Cqu8_tr03ux_T, Cquqd1_c_tr03D, Cquqd1_c_tr23D, Cquqd1_c_tr23D_T, Cquqd8_c_tr03D, CdH_c_T, Cledq_tr01ex,
+        Cqd1_tr03dx, Cqd1_tr03dx_T, Cqd8_tr03dx, Cqd8_tr03dx_T, Cquqd1_c_tr01U, Cquqd1_c_tr01U_T, Cquqd1_c_tr12Ux, Cquqd1_c_tr12Ux_T, Cquqd8_c_tr12Ux, Cquqd8_c_tr12Ux_T, CHud_c_T, CeH_c_T,
+        Cle_tr03ex, Cle_tr03ex_T, Cledq_c_tr23d, Cledq_c_tr23d_T, Clequ1_c_tr23U, Clequ1_c_tr23U_T, Clequ1_tr01ex, Clequ1_tr01eEex, Cqu1_tr12U, Cqu1_tr12UuU, Cqu8_tr12U, Cqu8_tr12UuU,
+        Cquqd1_tr03dx, Cquqd1_tr03dx_T, Cquqd1_tr03dDdx, Cquqd1_tr03dDdx_T, Cquqd1_tr23dx, Cquqd1_tr23dDdx, Cquqd8_tr03dx, Cquqd8_tr03dx_T, Cquqd8_tr03dDdx, Cquqd8_tr03dDdx_T, Cledq_c_tr01E, Cledq_c_tr01E_T,
+        Cledq_c_tr01EeE, Cledq_c_tr01EeE_T, Cqd1_tr12D, Cqd1_tr12DdD, Cqd8_tr12D, Cqd8_tr12DdD, Cquqd1_tr01ux, Cquqd1_tr01uUux, Cquqd1_tr12u, Cquqd1_tr12uUu, Cquqd8_tr12u, Cquqd8_tr12uUu,
+        Cle_tr12E, Cle_tr12EeE, Cledq_tr23Dx, Cledq_tr23DdDx, Clequ1_tr23ux, Clequ1_tr23uUux, Clequ3_tr23ux, Clequ3_tr01ex, Cld_tr231, Cld_tr23dDx, Cle_tr231, Cle_tr23eEx,
+        Cll_tr121, Cll_tr12Ee, Cll_tr231, Cll_tr23Eex, Clq1_tr231, Clq1_tr23Ddx, Clq1_tr23Uux, Clu_tr231, Clu_tr23uUx, Clq3_tr231, Clq3_tr23Ddx, Clq3_tr23Uux,
+        Ced_tr231, Ced_tr23dDx, Cee_tr231, Cee_tr23eEx, Ceu_tr231, Ceu_tr23uUx, Cle_tr011, Cle_tr01Eex, Cqe_tr011, Cqe_tr01Ddx, Cqe_tr01Uux, Clq1_tr011,
+        Clq1_tr01Eex, Cqd1_tr231, Cqd1_tr23dDx, Cqe_tr231, Cqe_tr23eEx, Cqq1_tr121, Cqq1_tr12Dd, Cqq1_tr12Uu, Cqq1_tr231, Cqq1_tr23Ddx, Cqq1_tr23Uux, Cqq3_tr121,
+        Cqq3_tr12Dd, Cqq3_tr12Uu, Cqu1_tr231, Cqu1_tr23uUx, Clq3_tr011, Clq3_tr01Eex, Cqq3_tr231, Cqq3_tr23Ddx, Cqq3_tr23Uux, Ceu_tr011, Ceu_tr01eEx, Clu_tr011,
+        Clu_tr01Eex, Cqu1_tr011, Cqu1_tr01Ddx, Cqu1_tr01Uux, Cud1_tr231, Cud1_tr23dDx, Cuu_tr121, Cuu_tr12uU, Cuu_tr231, Cuu_tr23uUx, Cdd_tr121, Cdd_tr12dD,
+        Cdd_tr231, Cdd_tr23dDx, Ced_tr011, Ced_tr01eEx, Cld_tr011, Cld_tr01Eex, Cqd1_tr011, Cqd1_tr01Ddx, Cqd1_tr01Uux, Cud1_tr011, Cud1_tr01uUx, Cud1_tr12uD,
+        Cud8_tr12uD, CHl3_T, Cll_tr121_T, Clq3_tr231_T, Cqd8_tr231, Cqu8_tr231, Cqd8_tr231_T, Cqq1_tr121_T, Cqq3_tr121_T, Cqu8_tr231_T, Cqu8_tr011, Cud8_tr231,
+        Cqu8_tr011_T, Cud8_tr231_T, Cuu_tr121_T, Cqd8_tr011, Cud8_tr011, Cdd_tr121_T, Cqd8_tr011_T, Cud8_tr011_T, Cledq_tr01ex_T, CuB_T, CuG_T, CuW_T,
+        CHd_rd, CHe_re, CHl1_pex, CHq1_pdx, CHq1_pux, CHq3_pDdx, CHq3_pUux, CHu_ru, CdH_c_T_pDx;
+    Ten Cll, Cqq1, Cqq3, Clq1, Clq3, Cee, Cuu, Cdd, Ceu, Ced, Cud1, Cud8,
+        Cle, Clu, Cld, Cqe, Cqu1, Cqu8, Cqd1, Cqd8, Cledq, Cledq_c, Cquqd1, Cquqd1_c,
+        Cquqd8, Cquqd8_c, Clequ1, Clequ1_c, Clequ3, Cdd_td, Cdd_pDx_td, Ced_td, Ced_pEx, Ceu_sUx, Ceu_pEx_sUx, Cld_rE,
+        Cle_sEx, Cle_pex, Cledq_tD, Cledq_sDx, Clequ1_tu, Clequ1_sux, Clequ3_tu, Clequ3_sux, Cll_sex, Clq1_tD, Clq1_rE, Clq3_rE,
+        Clu_sUx, Clu_rE_sUx, Cqd1_sDx, Cqd8_sDx, Cqd8_rD, Cqd8_sDx_td, Cqe_sEx, Cqe_pdx, Cqe_pux, Cqe_rU_sEx, Cqq1_tU, Cqq1_sdx,
+        Cqq1_rU, Cqq1_rD_sdx, Cqq3_tU, Cqq3_sdx, Cqq3_rU, Cqq3_rD_sdx, Cqu1_sUx, Cqu1_rU, Cqu8_sUx, Cqu8_rU, Cqu8_pdx, Cqu8_sUx_tu,
+        Cqu8_pux_rU, Cquqd1_td, Cquqd1_sux, Cquqd1_ru, Cquqd1_pdx_sux, Cquqd8_td, Cquqd8_sdx, Cquqd8_sux, Cquqd8_ru, Cquqd8_ru_td, Cquqd8_pdx_sux, Cud1_pUx,
+        Cud1_pUx_sDx, Cud8_sDx, Cud8_pUx_sDx, Cuu_pUx, Cuu_pUx_tu;
+    Num n_CHl3_01Eex, n_CHl3_011, n_CHq3_01Ddx, n_CHq3_01Uux, n_CHq3_011, n_CHud_01dUx, n_CdH_01dx, n_CeH_01ex, n_CuH_01ux, n_CdH_01dDdx, n_CeH_01eEex, n_CuH_01uUux,
+        n_CHd_01dDx, n_CHd_011, n_CHe_01eEx, n_CHe_011, n_CHl1_01Eex, n_CHl1_011, n_CHq1_01Ddx, n_CHq1_01Uux, n_CHq1_011, n_CHu_01uUx, n_CHu_011, n_CdG_01dx,
+        n_CuG_01ux, n_CdB_01dx, n_CeB_01ex, n_CuB_01ux, n_CdW_01dx, n_CeW_01ex, n_CuW_01ux, n_CHud_c_01uD, n_CdH_c_01D, n_CeH_c_01E, n_CuH_c_01U;
+
+void setSM(const double *y)                                                                 // couplings, products of Yukawa matrices and traces
+{
+    c.g2 = y[0]; c.g1 = y[1]; c.g3 = y[2]; c.lambda = y[3]; c.mh2 = y[4];
+    c.g1_2 = c.g1*c.g1;
+    c.g1_3 = c.g1*c.g1*c.g1;
+    c.g1_4 = c.g1*c.g1*c.g1*c.g1;
+    c.g2_2 = c.g2*c.g2;
+    c.g2_3 = c.g2*c.g2*c.g2;
+    c.g2_4 = c.g2*c.g2*c.g2*c.g2;
+    c.g3_2 = c.g3*c.g3;
+    c.g3_3 = c.g3*c.g3*c.g3;
+    c.lambda_2 = c.lambda*c.lambda;
+    c.mh2_2 = c.mh2*c.mh2;
+    zero(one); one.v[0] = one.v[8] = one.v[16] = 1.;
+    load(u, y, iYu, false); dagger(U, u);
+    load(d, y, iYd, false); dagger(D, d);
+    load(e, y, iYe, false); dagger(E, e);
+    setslot<1>(Dd, D, d);
+    setslot<1>(Ee, E, e);
+    setslot<1>(Uu, U, u);
+    setslot<1>(dD, d, D);
+    setslot<1>(dU, d, U);
+    setslot<1>(eE, e, E);
+    setslot<1>(uD, u, D);
+    setslot<1>(uU, u, U);
+    setslot<1>(DdD, Dd, D);
+    setslot<1>(DdU, Dd, U);
+    setslot<1>(EeE, Ee, E);
+    setslot<1>(UuD, Uu, D);
+    setslot<1>(UuU, Uu, U);
+    setslot<1>(dDd, dD, d);
+    setslot<1>(dUu, dU, u);
+    setslot<1>(eEe, eE, e);
+    setslot<1>(uDd, uD, d);
+    setslot<1>(uUu, uU, u);
+    setslot<1>(dDdD, dDd, D);
+    setslot<1>(eEeE, eEe, E);
+    setslot<1>(uUuU, uUu, U);
+    transpose(U_T, U);
+    transpose(d_T, d);
+    transpose(dU_T, dU);
+    transpose(e_T, e);
+    transpose(u_T, u);
+    c.tr_dD = dD.v[0] + dD.v[8] + dD.v[16];
+    c.tr_eE = eE.v[0] + eE.v[8] + eE.v[16];
+    c.tr_uU = uU.v[0] + uU.v[8] + uU.v[16];
+    c.tr_dDdD = dDdD.v[0] + dDdD.v[8] + dDdD.v[16];
+    c.tr_eEeE = eEeE.v[0] + eEeE.v[8] + eEeE.v[16];
+    c.tr_uUuU = uUuU.v[0] + uUuU.v[8] + uUuU.v[16];
+}
+void setC(const double *y)                                                                   // coefficients and the products used more than once
+{
+    c.CG = y[layout().C[iCG].comp[0].re];
+    c.CGtilde = y[layout().C[iCGtilde].comp[0].re];
+    c.CH = y[layout().C[iCH].comp[0].re];
+    c.CHB = y[layout().C[iCHB].comp[0].re];
+    c.CHBtilde = y[layout().C[iCHBtilde].comp[0].re];
+    c.CHD = y[layout().C[iCHD].comp[0].re];
+    c.CHG = y[layout().C[iCHG].comp[0].re];
+    c.CHGtilde = y[layout().C[iCHGtilde].comp[0].re];
+    c.CHW = y[layout().C[iCHW].comp[0].re];
+    c.CHWB = y[layout().C[iCHWB].comp[0].re];
+    c.CHWtilde = y[layout().C[iCHWtilde].comp[0].re];
+    c.CHWtildeB = y[layout().C[iCHWtildeB].comp[0].re];
+    c.CHbox = y[layout().C[iCHbox].comp[0].re];
+    c.CW = y[layout().C[iCW].comp[0].re];
+    c.CWtilde = y[layout().C[iCWtilde].comp[0].re];
+    load(CuH, y, iCuH, false);
+    load(CuH_c, y, iCuH, true);
+    load(CdH, y, iCdH, false);
+    load(CdH_c, y, iCdH, true);
+    load(CeH, y, iCeH, false);
+    load(CeH_c, y, iCeH, true);
+    load(CeW, y, iCeW, false);
+    load(CeB, y, iCeB, false);
+    load(CuG, y, iCuG, false);
+    load(CuW, y, iCuW, false);
+    load(CuB, y, iCuB, false);
+    load(CdG, y, iCdG, false);
+    load(CdW, y, iCdW, false);
+    load(CdB, y, iCdB, false);
+    load(CHl1, y, iCHl1, false);
+    load(CHl3, y, iCHl3, false);
+    load(CHe, y, iCHe, false);
+    load(CHq1, y, iCHq1, false);
+    load(CHq3, y, iCHq3, false);
+    load(CHu, y, iCHu, false);
+    load(CHd, y, iCHd, false);
+    load(CHud, y, iCHud, false);
+    load(CHud_c, y, iCHud, true);
+    load(Cll, y, iCll, false);
+    load(Cqq1, y, iCqq1, false);
+    load(Cqq3, y, iCqq3, false);
+    load(Clq1, y, iClq1, false);
+    load(Clq3, y, iClq3, false);
+    load(Cee, y, iCee, false);
+    load(Cuu, y, iCuu, false);
+    load(Cdd, y, iCdd, false);
+    load(Ceu, y, iCeu, false);
+    load(Ced, y, iCed, false);
+    load(Cud1, y, iCud1, false);
+    load(Cud8, y, iCud8, false);
+    load(Cle, y, iCle, false);
+    load(Clu, y, iClu, false);
+    load(Cld, y, iCld, false);
+    load(Cqe, y, iCqe, false);
+    load(Cqu1, y, iCqu1, false);
+    load(Cqu8, y, iCqu8, false);
+    load(Cqd1, y, iCqd1, false);
+    load(Cqd8, y, iCqd8, false);
+    load(Cledq, y, iCledq, false);
+    load(Cledq_c, y, iCledq, true);
+    load(Cquqd1, y, iCquqd1, false);
+    load(Cquqd1_c, y, iCquqd1, true);
+    load(Cquqd8, y, iCquqd8, false);
+    load(Cquqd8_c, y, iCquqd8, true);
+    load(Clequ1, y, iClequ1, false);
+    load(Clequ1_c, y, iClequ1, true);
+    load(Clequ3, y, iClequ3, false);
+    trace<0, 1>(Clequ1_c_tr01E, Clequ1_c, E);
+    traceT<0, 3>(Cqu1_tr03ux, Cqu1, u);
+    traceT<0, 3>(Cqu8_tr03ux, Cqu8, u);
+    trace<0, 3>(Cquqd1_c_tr03D, Cquqd1_c, D);
+    trace<2, 3>(Cquqd1_c_tr23D, Cquqd1_c, D);
+    trace<0, 3>(Cquqd8_c_tr03D, Cquqd8_c, D);
+    traceT<0, 1>(Cledq_tr01ex, Cledq, e);
+    traceT<0, 3>(Cqd1_tr03dx, Cqd1, d);
+    traceT<0, 3>(Cqd8_tr03dx, Cqd8, d);
+    trace<0, 1>(Cquqd1_c_tr01U, Cquqd1_c, U);
+    traceT<1, 2>(Cquqd1_c_tr12Ux, Cquqd1_c, U);
+    traceT<1, 2>(Cquqd8_c_tr12Ux, Cquqd8_c, U);
+    traceT<0, 3>(Cle_tr03ex, Cle, e);
+    trace<2, 3>(Cledq_c_tr23d, Cledq_c, d);
+    trace<2, 3>(Clequ1_c_tr23U, Clequ1_c, U);
+    traceT<0, 1>(Clequ1_tr01ex, Clequ1, e);
+    traceT<0, 1>(Clequ1_tr01eEex, Clequ1, eEe);
+    trace<1, 2>(Cqu1_tr12U, Cqu1, U);
+    trace<1, 2>(Cqu1_tr12UuU, Cqu1, UuU);
+    trace<1, 2>(Cqu8_tr12U, Cqu8, U);
+    trace<1, 2>(Cqu8_tr12UuU, Cqu8, UuU);
+    traceT<0, 3>(Cquqd1_tr03dx, Cquqd1, d);
+    traceT<0, 3>(Cquqd1_tr03dDdx, Cquqd1, dDd);
+    traceT<2, 3>(Cquqd1_tr23dx, Cquqd1, d);
+    traceT<2, 3>(Cquqd1_tr23dDdx, Cquqd1, dDd);
+    traceT<0, 3>(Cquqd8_tr03dx, Cquqd8, d);
+    traceT<0, 3>(Cquqd8_tr03dDdx, Cquqd8, dDd);
+    trace<0, 1>(Cledq_c_tr01E, Cledq_c, E);
+    trace<0, 1>(Cledq_c_tr01EeE, Cledq_c, EeE);
+    trace<1, 2>(Cqd1_tr12D, Cqd1, D);
+    trace<1, 2>(Cqd1_tr12DdD, Cqd1, DdD);
+    trace<1, 2>(Cqd8_tr12D, Cqd8, D);
+    trace<1, 2>(Cqd8_tr12DdD, Cqd8, DdD);
+    traceT<0, 1>(Cquqd1_tr01ux, Cquqd1, u);
+    traceT<0, 1>(Cquqd1_tr01uUux, Cquqd1, uUu);
+    trace<1, 2>(Cquqd1_tr12u, Cquqd1, u);
+    trace<1, 2>(Cquqd1_tr12uUu, Cquqd1, uUu);
+    trace<1, 2>(Cquqd8_tr12u, Cquqd8, u);
+    trace<1, 2>(Cquqd8_tr12uUu, Cquqd8, uUu);
+    trace<1, 2>(Cle_tr12E, Cle, E);
+    trace<1, 2>(Cle_tr12EeE, Cle, EeE);
+    traceT<2, 3>(Cledq_tr23Dx, Cledq, D);
+    traceT<2, 3>(Cledq_tr23DdDx, Cledq, DdD);
+    traceT<2, 3>(Clequ1_tr23ux, Clequ1, u);
+    traceT<2, 3>(Clequ1_tr23uUux, Clequ1, uUu);
+    traceT<2, 3>(Clequ3_tr23ux, Clequ3, u);
+    traceT<0, 1>(Clequ3_tr01ex, Clequ3, e);
+    trace1<2, 3>(Cld_tr231, Cld);
+    traceT<2, 3>(Cld_tr23dDx, Cld, dD);
+    trace1<2, 3>(Cle_tr231, Cle);
+    traceT<2, 3>(Cle_tr23eEx, Cle, eE);
+    trace1<1, 2>(Cll_tr121, Cll);
+    trace<1, 2>(Cll_tr12Ee, Cll, Ee);
+    trace1<2, 3>(Cll_tr231, Cll);
+    traceT<2, 3>(Cll_tr23Eex, Cll, Ee);
+    trace1<2, 3>(Clq1_tr231, Clq1);
+    traceT<2, 3>(Clq1_tr23Ddx, Clq1, Dd);
+    traceT<2, 3>(Clq1_tr23Uux, Clq1, Uu);
+    trace1<2, 3>(Clu_tr231, Clu);
+    traceT<2, 3>(Clu_tr23uUx, Clu, uU);
+    trace1<2, 3>(Clq3_tr231, Clq3);
+    traceT<2, 3>(Clq3_tr23Ddx, Clq3, Dd);
+    traceT<2, 3>(Clq3_tr23Uux, Clq3, Uu);
+    trace1<2, 3>(Ced_tr231, Ced);
+    traceT<2, 3>(Ced_tr23dDx, Ced, dD);
+    trace1<2, 3>(Cee_tr231, Cee);
+    traceT<2, 3>(Cee_tr23eEx, Cee, eE);
+    trace1<2, 3>(Ceu_tr231, Ceu);
+    traceT<2, 3>(Ceu_tr23uUx, Ceu, uU);
+    trace1<0, 1>(Cle_tr011, Cle);
+    traceT<0, 1>(Cle_tr01Eex, Cle, Ee);
+    trace1<0, 1>(Cqe_tr011, Cqe);
+    traceT<0, 1>(Cqe_tr01Ddx, Cqe, Dd);
+    traceT<0, 1>(Cqe_tr01Uux, Cqe, Uu);
+    trace1<0, 1>(Clq1_tr011, Clq1);
+    traceT<0, 1>(Clq1_tr01Eex, Clq1, Ee);
+    trace1<2, 3>(Cqd1_tr231, Cqd1);
+    traceT<2, 3>(Cqd1_tr23dDx, Cqd1, dD);
+    trace1<2, 3>(Cqe_tr231, Cqe);
+    traceT<2, 3>(Cqe_tr23eEx, Cqe, eE);
+    trace1<1, 2>(Cqq1_tr121, Cqq1);
+    trace<1, 2>(Cqq1_tr12Dd, Cqq1, Dd);
+    trace<1, 2>(Cqq1_tr12Uu, Cqq1, Uu);
+    trace1<2, 3>(Cqq1_tr231, Cqq1);
+    traceT<2, 3>(Cqq1_tr23Ddx, Cqq1, Dd);
+    traceT<2, 3>(Cqq1_tr23Uux, Cqq1, Uu);
+    trace1<1, 2>(Cqq3_tr121, Cqq3);
+    trace<1, 2>(Cqq3_tr12Dd, Cqq3, Dd);
+    trace<1, 2>(Cqq3_tr12Uu, Cqq3, Uu);
+    trace1<2, 3>(Cqu1_tr231, Cqu1);
+    traceT<2, 3>(Cqu1_tr23uUx, Cqu1, uU);
+    trace1<0, 1>(Clq3_tr011, Clq3);
+    traceT<0, 1>(Clq3_tr01Eex, Clq3, Ee);
+    trace1<2, 3>(Cqq3_tr231, Cqq3);
+    traceT<2, 3>(Cqq3_tr23Ddx, Cqq3, Dd);
+    traceT<2, 3>(Cqq3_tr23Uux, Cqq3, Uu);
+    trace1<0, 1>(Ceu_tr011, Ceu);
+    traceT<0, 1>(Ceu_tr01eEx, Ceu, eE);
+    trace1<0, 1>(Clu_tr011, Clu);
+    traceT<0, 1>(Clu_tr01Eex, Clu, Ee);
+    trace1<0, 1>(Cqu1_tr011, Cqu1);
+    traceT<0, 1>(Cqu1_tr01Ddx, Cqu1, Dd);
+    traceT<0, 1>(Cqu1_tr01Uux, Cqu1, Uu);
+    trace1<2, 3>(Cud1_tr231, Cud1);
+    traceT<2, 3>(Cud1_tr23dDx, Cud1, dD);
+    trace1<1, 2>(Cuu_tr121, Cuu);
+    trace<1, 2>(Cuu_tr12uU, Cuu, uU);
+    trace1<2, 3>(Cuu_tr231, Cuu);
+    traceT<2, 3>(Cuu_tr23uUx, Cuu, uU);
+    trace1<1, 2>(Cdd_tr121, Cdd);
+    trace<1, 2>(Cdd_tr12dD, Cdd, dD);
+    trace1<2, 3>(Cdd_tr231, Cdd);
+    traceT<2, 3>(Cdd_tr23dDx, Cdd, dD);
+    trace1<0, 1>(Ced_tr011, Ced);
+    traceT<0, 1>(Ced_tr01eEx, Ced, eE);
+    trace1<0, 1>(Cld_tr011, Cld);
+    traceT<0, 1>(Cld_tr01Eex, Cld, Ee);
+    trace1<0, 1>(Cqd1_tr011, Cqd1);
+    traceT<0, 1>(Cqd1_tr01Ddx, Cqd1, Dd);
+    traceT<0, 1>(Cqd1_tr01Uux, Cqd1, Uu);
+    trace1<0, 1>(Cud1_tr011, Cud1);
+    traceT<0, 1>(Cud1_tr01uUx, Cud1, uU);
+    trace<1, 2>(Cud1_tr12uD, Cud1, uD);
+    trace<1, 2>(Cud8_tr12uD, Cud8, uD);
+    trace1<2, 3>(Cqd8_tr231, Cqd8);
+    trace1<2, 3>(Cqu8_tr231, Cqu8);
+    trace1<0, 1>(Cqu8_tr011, Cqu8);
+    trace1<2, 3>(Cud8_tr231, Cud8);
+    trace1<0, 1>(Cqd8_tr011, Cqd8);
+    trace1<0, 1>(Cud8_tr011, Cud8);
+    transpose(CuH_c_T, CuH_c);
+    transpose(Clequ1_c_tr01E_T, Clequ1_c_tr01E);
+    transpose(Cqu1_tr03ux_T, Cqu1_tr03ux);
+    transpose(Cqu8_tr03ux_T, Cqu8_tr03ux);
+    transpose(Cquqd1_c_tr23D_T, Cquqd1_c_tr23D);
+    transpose(CdH_c_T, CdH_c);
+    transpose(Cqd1_tr03dx_T, Cqd1_tr03dx);
+    transpose(Cqd8_tr03dx_T, Cqd8_tr03dx);
+    transpose(Cquqd1_c_tr01U_T, Cquqd1_c_tr01U);
+    transpose(Cquqd1_c_tr12Ux_T, Cquqd1_c_tr12Ux);
+    transpose(Cquqd8_c_tr12Ux_T, Cquqd8_c_tr12Ux);
+    transpose(CHud_c_T, CHud_c);
+    transpose(CeH_c_T, CeH_c);
+    transpose(Cle_tr03ex_T, Cle_tr03ex);
+    transpose(Cledq_c_tr23d_T, Cledq_c_tr23d);
+    transpose(Clequ1_c_tr23U_T, Clequ1_c_tr23U);
+    transpose(Cquqd1_tr03dx_T, Cquqd1_tr03dx);
+    transpose(Cquqd1_tr03dDdx_T, Cquqd1_tr03dDdx);
+    transpose(Cquqd8_tr03dx_T, Cquqd8_tr03dx);
+    transpose(Cquqd8_tr03dDdx_T, Cquqd8_tr03dDdx);
+    transpose(Cledq_c_tr01E_T, Cledq_c_tr01E);
+    transpose(Cledq_c_tr01EeE_T, Cledq_c_tr01EeE);
+    transpose(CHl3_T, CHl3);
+    transpose(Cll_tr121_T, Cll_tr121);
+    transpose(Clq3_tr231_T, Clq3_tr231);
+    transpose(Cqd8_tr231_T, Cqd8_tr231);
+    transpose(Cqq1_tr121_T, Cqq1_tr121);
+    transpose(Cqq3_tr121_T, Cqq3_tr121);
+    transpose(Cqu8_tr231_T, Cqu8_tr231);
+    transpose(Cqu8_tr011_T, Cqu8_tr011);
+    transpose(Cud8_tr231_T, Cud8_tr231);
+    transpose(Cuu_tr121_T, Cuu_tr121);
+    transpose(Cdd_tr121_T, Cdd_tr121);
+    transpose(Cqd8_tr011_T, Cqd8_tr011);
+    transpose(Cud8_tr011_T, Cud8_tr011);
+    transpose(Cledq_tr01ex_T, Cledq_tr01ex);
+    transpose(CuB_T, CuB);
+    transpose(CuG_T, CuG);
+    transpose(CuW_T, CuW);
+    n_CHl3_01Eex = fullT(CHl3, Ee);
+    n_CHl3_011 = full1(CHl3);
+    n_CHq3_01Ddx = fullT(CHq3, Dd);
+    n_CHq3_01Uux = fullT(CHq3, Uu);
+    n_CHq3_011 = full1(CHq3);
+    n_CHud_01dUx = fullT(CHud, dU);
+    n_CdH_01dx = fullT(CdH, d);
+    n_CeH_01ex = fullT(CeH, e);
+    n_CuH_01ux = fullT(CuH, u);
+    n_CdH_01dDdx = fullT(CdH, dDd);
+    n_CeH_01eEex = fullT(CeH, eEe);
+    n_CuH_01uUux = fullT(CuH, uUu);
+    n_CHd_01dDx = fullT(CHd, dD);
+    n_CHd_011 = full1(CHd);
+    n_CHe_01eEx = fullT(CHe, eE);
+    n_CHe_011 = full1(CHe);
+    n_CHl1_01Eex = fullT(CHl1, Ee);
+    n_CHl1_011 = full1(CHl1);
+    n_CHq1_01Ddx = fullT(CHq1, Dd);
+    n_CHq1_01Uux = fullT(CHq1, Uu);
+    n_CHq1_011 = full1(CHq1);
+    n_CHu_01uUx = fullT(CHu, uU);
+    n_CHu_011 = full1(CHu);
+    n_CdG_01dx = fullT(CdG, d);
+    n_CuG_01ux = fullT(CuG, u);
+    n_CdB_01dx = fullT(CdB, d);
+    n_CeB_01ex = fullT(CeB, e);
+    n_CuB_01ux = fullT(CuB, u);
+    n_CdW_01dx = fullT(CdW, d);
+    n_CeW_01ex = fullT(CeW, e);
+    n_CuW_01ux = fullT(CuW, u);
+    n_CHud_c_01uD = full(CHud_c, uD);
+    n_CdH_c_01D = full(CdH_c, D);
+    n_CeH_c_01E = full(CeH_c, E);
+    n_CuH_c_01U = full(CuH_c, U);
+    setslot<1>(CHd_rd, CHd, d);
+    setslot<1>(CHe_re, CHe, e);
+    setslotT<0>(CHl1_pex, CHl1, e);
+    setslotT<0>(CHq1_pdx, CHq1, d);
+    setslotT<0>(CHq1_pux, CHq1, u);
+    setslotT<0>(CHq3_pDdx, CHq3, Dd);
+    setslotT<0>(CHq3_pUux, CHq3, Uu);
+    setslot<1>(CHu_ru, CHu, u);
+    setslotT<0>(CdH_c_T_pDx, CdH_c_T, D);
+    setslot<3>(Cdd_td, Cdd, d);
+    setslotT<0>(Cdd_pDx_td, Cdd_td, D);
+    setslot<3>(Ced_td, Ced, d);
+    setslotT<0>(Ced_pEx, Ced, E);
+    setslotT<2>(Ceu_sUx, Ceu, U);
+    setslotT<0>(Ceu_pEx_sUx, Ceu_sUx, E);
+    setslot<1>(Cld_rE, Cld, E);
+    setslotT<2>(Cle_sEx, Cle, E);
+    setslotT<0>(Cle_pex, Cle, e);
+    setslot<3>(Cledq_tD, Cledq, D);
+    setslotT<2>(Cledq_sDx, Cledq, D);
+    setslot<3>(Clequ1_tu, Clequ1, u);
+    setslotT<2>(Clequ1_sux, Clequ1, u);
+    setslot<3>(Clequ3_tu, Clequ3, u);
+    setslotT<2>(Clequ3_sux, Clequ3, u);
+    setslotT<2>(Cll_sex, Cll, e);
+    setslot<3>(Clq1_tD, Clq1, D);
+    setslot<1>(Clq1_rE, Clq1, E);
+    setslot<1>(Clq3_rE, Clq3, E);
+    setslotT<2>(Clu_sUx, Clu, U);
+    setslot<1>(Clu_rE_sUx, Clu_sUx, E);
+    setslotT<2>(Cqd1_sDx, Cqd1, D);
+    setslotT<2>(Cqd8_sDx, Cqd8, D);
+    setslot<1>(Cqd8_rD, Cqd8, D);
+    setslot<3>(Cqd8_sDx_td, Cqd8_sDx, d);
+    setslotT<2>(Cqe_sEx, Cqe, E);
+    setslotT<0>(Cqe_pdx, Cqe, d);
+    setslotT<0>(Cqe_pux, Cqe, u);
+    setslot<1>(Cqe_rU_sEx, Cqe_sEx, U);
+    setslot<3>(Cqq1_tU, Cqq1, U);
+    setslotT<2>(Cqq1_sdx, Cqq1, d);
+    setslot<1>(Cqq1_rU, Cqq1, U);
+    setslot<1>(Cqq1_rD_sdx, Cqq1_sdx, D);
+    setslot<3>(Cqq3_tU, Cqq3, U);
+    setslotT<2>(Cqq3_sdx, Cqq3, d);
+    setslot<1>(Cqq3_rU, Cqq3, U);
+    setslot<1>(Cqq3_rD_sdx, Cqq3_sdx, D);
+    setslotT<2>(Cqu1_sUx, Cqu1, U);
+    setslot<1>(Cqu1_rU, Cqu1, U);
+    setslotT<2>(Cqu8_sUx, Cqu8, U);
+    setslot<1>(Cqu8_rU, Cqu8, U);
+    setslotT<0>(Cqu8_pdx, Cqu8, d);
+    setslot<3>(Cqu8_sUx_tu, Cqu8_sUx, u);
+    setslotT<0>(Cqu8_pux_rU, Cqu8_rU, u);
+    setslot<3>(Cquqd1_td, Cquqd1, d);
+    setslotT<2>(Cquqd1_sux, Cquqd1, u);
+    setslot<1>(Cquqd1_ru, Cquqd1, u);
+    setslotT<0>(Cquqd1_pdx_sux, Cquqd1_sux, d);
+    setslot<3>(Cquqd8_td, Cquqd8, d);
+    setslotT<2>(Cquqd8_sdx, Cquqd8, d);
+    setslotT<2>(Cquqd8_sux, Cquqd8, u);
+    setslot<1>(Cquqd8_ru, Cquqd8, u);
+    setslot<3>(Cquqd8_ru_td, Cquqd8_ru, d);
+    setslotT<0>(Cquqd8_pdx_sux, Cquqd8_sux, d);
+    setslotT<0>(Cud1_pUx, Cud1, U);
+    setslotT<2>(Cud1_pUx_sDx, Cud1_pUx, D);
+    setslotT<2>(Cud8_sDx, Cud8, D);
+    setslotT<0>(Cud8_pUx_sDx, Cud8_sDx, U);
+    setslotT<0>(Cuu_pUx, Cuu, U);
+    setslot<3>(Cuu_pUx_tu, Cuu_pUx, u);
+}
+void beta_g2(double *f)
+{
+    const double g2_3 = c.g2_3;
+    f[layout().C[ig2].comp[0].re] = 2.*(-19./12.*g2_3);
+}
+void beta_g1(double *f)
+{
+    const double g1_3 = c.g1_3;
+    f[layout().C[ig1].comp[0].re] = 2.*(41./12.*g1_3);
+}
+void beta_g3(double *f)
+{
+    const double g3_3 = c.g3_3;
+    f[layout().C[ig3].comp[0].re] = 2.*(-7./2.*g3_3);
+}
+void beta_lambda(double *f)
+{
+    const double g1_2 = c.g1_2, g1_4 = c.g1_4, g2_2 = c.g2_2, g2_4 = c.g2_4, lambda = c.lambda, lambda_2 = c.lambda_2, tr_dD = c.tr_dD, tr_dDdD = c.tr_dDdD, tr_eE = c.tr_eE, tr_eEeE = c.tr_eEeE, tr_uU = c.tr_uU, tr_uUuU = c.tr_uUuU;
+    f[layout().C[ilambda].comp[0].re] = 2.*(3./8.*g1_2*g2_2 - 3./2.*g1_2*lambda + 3./16.*g1_4 - 9./2.*g2_2*lambda + 9./16.*g2_4 + 6.*lambda*tr_dD + 2.*lambda*tr_eE + 6.*lambda*tr_uU + 12.*lambda_2 - 3.*tr_dDdD - tr_eEeE - 3.*tr_uUuU);
+}
+void beta_mh2(double *f)
+{
+    const double g1_2 = c.g1_2, g2_2 = c.g2_2, lambda = c.lambda, mh2 = c.mh2, tr_dD = c.tr_dD, tr_eE = c.tr_eE, tr_uU = c.tr_uU;
+    f[layout().C[imh2].comp[0].re] = 2.*(-3./4.*g1_2*mh2 - 9./4.*g2_2*mh2 + 6.*lambda*mh2 + 3.*mh2*tr_dD + mh2*tr_eE + 3.*mh2*tr_uU);
+}
+void beta_Yu(double *f)
+{
+    const double g1_2 = c.g1_2, g2_2 = c.g2_2, g3_2 = c.g3_2, tr_dD = c.tr_dD, tr_eE = c.tr_eE, tr_uU = c.tr_uU;
+    Mat a;
+    zero(a);
+    addz(a, -17./12.*g1_2 - 9./4.*g2_2 - 8.*g3_2 + 3.*tr_dD + tr_eE + 3.*tr_uU, 0., u);
+    addz(a, -3./2., 0., uDd);
+    addz(a, 3./2., 0., uUu);
+    store(f, iYu, a);
+}
+void beta_Yd(double *f)
+{
+    const double g1_2 = c.g1_2, g2_2 = c.g2_2, g3_2 = c.g3_2, tr_dD = c.tr_dD, tr_eE = c.tr_eE, tr_uU = c.tr_uU;
+    Mat a;
+    zero(a);
+    addz(a, -5./12.*g1_2 - 9./4.*g2_2 - 8.*g3_2 + 3.*tr_dD + tr_eE + 3.*tr_uU, 0., d);
+    addz(a, 3./2., 0., dDd);
+    addz(a, -3./2., 0., dUu);
+    store(f, iYd, a);
+}
+void beta_Ye(double *f)
+{
+    const double g1_2 = c.g1_2, g2_2 = c.g2_2, tr_dD = c.tr_dD, tr_eE = c.tr_eE, tr_uU = c.tr_uU;
+    Mat a;
+    zero(a);
+    addz(a, -15./4.*g1_2 - 9./4.*g2_2 + 3.*tr_dD + tr_eE + 3.*tr_uU, 0., e);
+    addz(a, 3./2., 0., eEe);
+    store(f, iYe, a);
+}
+void beta_g2_dim6(double *f)
+{
+    const double CHW = c.CHW, g2 = c.g2, mh2 = c.mh2;
+    f[layout().C[ig2].comp[0].re] += 2.*(-2.*g2*mh2*CHW);
+}
+void beta_g1_dim6(double *f)
+{
+    const double CHB = c.CHB, g1 = c.g1, mh2 = c.mh2;
+    f[layout().C[ig1].comp[0].re] += 2.*(-2.*g1*mh2*CHB);
+}
+void beta_g3_dim6(double *f)
+{
+    const double CHG = c.CHG, g3 = c.g3, mh2 = c.mh2;
+    f[layout().C[ig3].comp[0].re] += 2.*(-2.*g3*mh2*CHG);
+}
+void beta_lambda_dim6(double *f)
+{
+    const double CH = c.CH, CHB = c.CHB, CHD = c.CHD, CHW = c.CHW, CHWB = c.CHWB, CHbox = c.CHbox, g1 = c.g1, g1_2 = c.g1_2, g2 = c.g2, g2_2 = c.g2_2, lambda = c.lambda, mh2 = c.mh2;
+    f[layout().C[ilambda].comp[0].re] += 2.*(6.*mh2*CH + 3./2.*g1_2*mh2*CHB + (3./4.*g1_2*mh2 - 3./4.*g2_2*mh2 + 6.*lambda*mh2)*CHD + 9./2.*g2_2*mh2*CHW + 3./2.*g1*g2*mh2*CHWB + (5./3.*g2_2*mh2 - 16.*lambda*mh2)*CHbox - 2.*mh2*n_CHl3_01Eex.r + 2./3.*g2_2*mh2*n_CHl3_011.r - 6.*mh2*n_CHq3_01Ddx.r - 6.*mh2*n_CHq3_01Uux.r + 2.*g2_2*mh2*n_CHq3_011.r + 6.*mh2*n_CHud_01dUx.r + 3.*mh2*n_CdH_01dx.r + mh2*n_CeH_01ex.r + 3.*mh2*n_CuH_01ux.r);
+}
+void beta_mh2_dim6(double *f)
+{
+    const double CHD = c.CHD, CHbox = c.CHbox, mh2_2 = c.mh2_2;
+    f[layout().C[imh2].comp[0].re] += 2.*(mh2_2*CHD - 2.*mh2_2*CHbox);
+}
+void beta_Yu_dim6(double *f)
+{
+    const double CHD = c.CHD, CHbox = c.CHbox, mh2 = c.mh2;
+    Mat a; Mat m;
+    SETM(a, -mh2*CHq1_pux[k] + mh2*CHu_ru[k] + 3.*mh2*CuH_c_T[k] - mh2*Clequ1_c_tr01E_T[k] - 2.*mh2*Cqu1_tr03ux_T[k] - 8./3.*mh2*Cqu8_tr03ux_T[k] + 1./2.*mh2*Cquqd1_c_tr03D[k] + 3.*mh2*Cquqd1_c_tr23D_T[k] + 2./3.*mh2*Cquqd8_c_tr03D[k])
+    SETM(m, 3.*mh2*u[k])
+    slotT<0>(a, CHq3, m);
+    SETM(m, -mh2*d[k])
+    slot<1>(a, CHud, m);
+    addz(a, 1./2.*mh2*CHD - mh2*CHbox, 0., u);
+    store(f, iYu, a, true);
+}
+void beta_Yd_dim6(double *f)
+{
+    const double CHD = c.CHD, CHbox = c.CHbox, mh2 = c.mh2;
+    Mat a; Mat m;
+    SETM(a, -mh2*CHd_rd[k] + mh2*CHq1_pdx[k] + 3.*mh2*CdH_c_T[k] + mh2*Cledq_tr01ex[k] - 2.*mh2*Cqd1_tr03dx_T[k] - 8./3.*mh2*Cqd8_tr03dx_T[k] + 3.*mh2*Cquqd1_c_tr01U_T[k] + 1./2.*mh2*Cquqd1_c_tr12Ux_T[k] + 2./3.*mh2*Cquqd8_c_tr12Ux_T[k])
+    SETM(m, 3.*mh2*d[k])
+    slotT<0>(a, CHq3, m);
+    SETM(m, -mh2*u[k])
+    slot<1>(a, CHud_c_T, m);
+    addz(a, 1./2.*mh2*CHD - mh2*CHbox, 0., d);
+    store(f, iYd, a, true);
+}
+void beta_Ye_dim6(double *f)
+{
+    const double CHD = c.CHD, CHbox = c.CHbox, mh2 = c.mh2;
+    Mat a; Mat m;
+    SETM(a, -mh2*CHe_re[k] + mh2*CHl1_pex[k] + 3.*mh2*CeH_c_T[k] - 2.*mh2*Cle_tr03ex_T[k] + 3.*mh2*Cledq_c_tr23d_T[k] - 3.*mh2*Clequ1_c_tr23U_T[k])
+    SETM(m, 3.*mh2*e[k])
+    slotT<0>(a, CHl3, m);
+    addz(a, 1./2.*mh2*CHD - mh2*CHbox, 0., e);
+    store(f, iYe, a, true);
+}
+void beta_CG(double *f)
+{
+    const double CG = c.CG, g3_2 = c.g3_2;
+    f[layout().C[iCG].comp[0].re] = 2.*(15./2.*g3_2*CG);
+}
+void beta_CGtilde(double *f)
+{
+    const double CGtilde = c.CGtilde, g3_2 = c.g3_2;
+    f[layout().C[iCGtilde].comp[0].re] = 2.*(15./2.*g3_2*CGtilde);
+}
+void beta_CW(double *f)
+{
+    const double CW = c.CW, g2_2 = c.g2_2;
+    f[layout().C[iCW].comp[0].re] = 2.*(29./4.*g2_2*CW);
+}
+void beta_CWtilde(double *f)
+{
+    const double CWtilde = c.CWtilde, g2_2 = c.g2_2;
+    f[layout().C[iCWtilde].comp[0].re] = 2.*(29./4.*g2_2*CWtilde);
+}
+void beta_CH(double *f)
+{
+    const double CH = c.CH, CHB = c.CHB, CHD = c.CHD, CHW = c.CHW, CHWB = c.CHWB, CHbox = c.CHbox, g1 = c.g1, g1_2 = c.g1_2, g1_3 = c.g1_3, g1_4 = c.g1_4, g2 = c.g2, g2_2 = c.g2_2, g2_3 = c.g2_3, g2_4 = c.g2_4, lambda = c.lambda, lambda_2 = c.lambda_2, tr_dD = c.tr_dD, tr_eE = c.tr_eE, tr_uU = c.tr_uU;
+    f[layout().C[iCH].comp[0].re] = 2.*((-9./4.*g1_2 - 27./4.*g2_2 + 54.*lambda + 9.*tr_dD + 3.*tr_eE + 9.*tr_uU)*CH + (-3./2.*g1_2*g2_2 + 6.*g1_2*lambda - 3./2.*g1_4)*CHB + (-3./4.*g1_2*g2_2 + 3.*g1_2*lambda - 3./8.*g1_4 - 3.*g2_2*lambda - 3./8.*g2_4 + 24.*lambda_2)*CHD + (-3./2.*g1_2*g2_2 + 18.*g2_2*lambda - 9./2.*g2_4)*CHW + (6.*g1*g2*lambda - 3./2.*g1*g2_3 - 3./2.*g1_3*g2)*CHWB + (20./3.*g2_2*lambda - 80.*lambda_2)*CHbox - 8.*lambda*n_CHl3_01Eex.r + 8./3.*g2_2*lambda*n_CHl3_011.r - 24.*lambda*n_CHq3_01Ddx.r - 24.*lambda*n_CHq3_01Uux.r + 8.*g2_2*lambda*n_CHq3_011.r + 24.*lambda*n_CHud_01dUx.r - 12.*n_CdH_01dDdx.r + 12.*lambda*n_CdH_01dx.r - 4.*n_CeH_01eEex.r + 4.*lambda*n_CeH_01ex.r - 12.*n_CuH_01uUux.r + 12.*lambda*n_CuH_01ux.r);
+}
+void beta_CHbox(double *f)
+{
+    const double CHD = c.CHD, CHbox = c.CHbox, g1_2 = c.g1_2, g2_2 = c.g2_2, lambda = c.lambda, tr_dD = c.tr_dD, tr_eE = c.tr_eE, tr_uU = c.tr_uU;
+    f[layout().C[iCHbox].comp[0].re] = 2.*(5./6.*g1_2*CHD + (-2./3.*g1_2 - 2.*g2_2 + 12.*lambda + 6.*tr_dD + 2.*tr_eE + 6.*tr_uU)*CHbox + 3.*n_CHd_01dDx.r - 1./3.*g1_2*n_CHd_011.r + n_CHe_01eEx.r - 1./3.*g1_2*n_CHe_011.r - n_CHl1_01Eex.r - 1./3.*g1_2*n_CHl1_011.r - 3.*n_CHl3_01Eex.r + g2_2*n_CHl3_011.r - 3.*n_CHq1_01Ddx.r + 3.*n_CHq1_01Uux.r + 1./3.*g1_2*n_CHq1_011.r - 9.*n_CHq3_01Ddx.r - 9.*n_CHq3_01Uux.r + 3.*g2_2*n_CHq3_011.r - 3.*n_CHu_01uUx.r + 2./3.*g1_2*n_CHu_011.r + 6.*n_CHud_01dUx.r);
+}
+void beta_CHD(double *f)
+{
+    const double CHD = c.CHD, CHbox = c.CHbox, g1_2 = c.g1_2, g2_2 = c.g2_2, lambda = c.lambda, tr_dD = c.tr_dD, tr_eE = c.tr_eE, tr_uU = c.tr_uU;
+    f[layout().C[iCHD].comp[0].re] = 2.*((-5./12.*g1_2 + 9./4.*g2_2 + 6.*lambda + 6.*tr_dD + 2.*tr_eE + 6.*tr_uU)*CHD + 10./3.*g1_2*CHbox + 12.*n_CHd_01dDx.r - 4./3.*g1_2*n_CHd_011.r + 4.*n_CHe_01eEx.r - 4./3.*g1_2*n_CHe_011.r - 4.*n_CHl1_01Eex.r - 4./3.*g1_2*n_CHl1_011.r - 12.*n_CHq1_01Ddx.r + 12.*n_CHq1_01Uux.r + 4./3.*g1_2*n_CHq1_011.r - 12.*n_CHu_01uUx.r + 8./3.*g1_2*n_CHu_011.r - 12.*n_CHud_01dUx.r);
+}
+void beta_CHG(double *f)
+{
+    const double CHG = c.CHG, g1_2 = c.g1_2, g2_2 = c.g2_2, g3 = c.g3, g3_2 = c.g3_2, lambda = c.lambda, tr_dD = c.tr_dD, tr_eE = c.tr_eE, tr_uU = c.tr_uU;
+    f[layout().C[iCHG].comp[0].re] = 2.*((-3./4.*g1_2 - 9./4.*g2_2 - 7.*g3_2 + 6.*lambda + 3.*tr_dD + tr_eE + 3.*tr_uU)*CHG - 2.*g3*n_CdG_01dx.r - 2.*g3*n_CuG_01ux.r);
+}
+void beta_CHB(double *f)
+{
+    const double CHB = c.CHB, CHWB = c.CHWB, g1 = c.g1, g1_2 = c.g1_2, g2 = c.g2, g2_2 = c.g2_2, lambda = c.lambda, tr_dD = c.tr_dD, tr_eE = c.tr_eE, tr_uU = c.tr_uU;
+    f[layout().C[iCHB].comp[0].re] = 2.*((85./12.*g1_2 - 9./4.*g2_2 + 6.*lambda + 3.*tr_dD + tr_eE + 3.*tr_uU)*CHB + 3./2.*g1*g2*CHWB + g1*n_CdB_01dx.r + 3.*g1*n_CeB_01ex.r - 5.*g1*n_CuB_01ux.r);
+}
+void beta_CHW(double *f)
+{
+    const double CHW = c.CHW, CHWB = c.CHWB, CW = c.CW, g1 = c.g1, g1_2 = c.g1_2, g2 = c.g2, g2_2 = c.g2_2, g2_3 = c.g2_3, lambda = c.lambda, tr_dD = c.tr_dD, tr_eE = c.tr_eE, tr_uU = c.tr_uU;
+    f[layout().C[iCHW].comp[0].re] = 2.*((-3./4.*g1_2 - 53./12.*g2_2 + 6.*lambda + 3.*tr_dD + tr_eE + 3.*tr_uU)*CHW + 1./2.*g1*g2*CHWB - 15./2.*g2_3*CW - 3.*g2*n_CdW_01dx.r - g2*n_CeW_01ex.r - 3.*g2*n_CuW_01ux.r);
+}
+void beta_CHWB(double *f)
+{
+    const double CHB = c.CHB, CHW = c.CHW, CHWB = c.CHWB, CW = c.CW, g1 = c.g1, g1_2 = c.g1_2, g2 = c.g2, g2_2 = c.g2_2, lambda = c.lambda, tr_dD = c.tr_dD, tr_eE = c.tr_eE, tr_uU = c.tr_uU;
+    f[layout().C[iCHWB].comp[0].re] = 2.*(g1*g2*CHB + g1*g2*CHW + (19./6.*g1_2 + 2./3.*g2_2 + 2.*lambda + 3.*tr_dD + tr_eE + 3.*tr_uU)*CHWB + 3./2.*g1*g2_2*CW - 3.*g2*n_CdB_01dx.r + g1*n_CdW_01dx.r - g2*n_CeB_01ex.r + 3.*g1*n_CeW_01ex.r + 3.*g2*n_CuB_01ux.r + 5.*g1*n_CuW_01ux.r);
+}
+void beta_CHGtilde(double *f)
+{
+    const double CHGtilde = c.CHGtilde, g1_2 = c.g1_2, g2_2 = c.g2_2, g3 = c.g3, g3_2 = c.g3_2, lambda = c.lambda, tr_dD = c.tr_dD, tr_eE = c.tr_eE, tr_uU = c.tr_uU;
+    f[layout().C[iCHGtilde].comp[0].re] = 2.*((-3./4.*g1_2 - 9./4.*g2_2 - 7.*g3_2 + 6.*lambda + 3.*tr_dD + tr_eE + 3.*tr_uU)*CHGtilde - 2.*g3*n_CdG_01dx.i - 2.*g3*n_CuG_01ux.i);
+}
+void beta_CHBtilde(double *f)
+{
+    const double CHBtilde = c.CHBtilde, CHWtildeB = c.CHWtildeB, g1 = c.g1, g1_2 = c.g1_2, g2 = c.g2, g2_2 = c.g2_2, lambda = c.lambda, tr_dD = c.tr_dD, tr_eE = c.tr_eE, tr_uU = c.tr_uU;
+    f[layout().C[iCHBtilde].comp[0].re] = 2.*((85./12.*g1_2 - 9./4.*g2_2 + 6.*lambda + 3.*tr_dD + tr_eE + 3.*tr_uU)*CHBtilde + 3./2.*g1*g2*CHWtildeB + g1*n_CdB_01dx.i + 3.*g1*n_CeB_01ex.i - 5.*g1*n_CuB_01ux.i);
+}
+void beta_CHWtilde(double *f)
+{
+    const double CHWtilde = c.CHWtilde, CHWtildeB = c.CHWtildeB, CWtilde = c.CWtilde, g1 = c.g1, g1_2 = c.g1_2, g2 = c.g2, g2_2 = c.g2_2, g2_3 = c.g2_3, lambda = c.lambda, tr_dD = c.tr_dD, tr_eE = c.tr_eE, tr_uU = c.tr_uU;
+    f[layout().C[iCHWtilde].comp[0].re] = 2.*((-3./4.*g1_2 - 53./12.*g2_2 + 6.*lambda + 3.*tr_dD + tr_eE + 3.*tr_uU)*CHWtilde + 1./2.*g1*g2*CHWtildeB - 15./2.*g2_3*CWtilde - 3.*g2*n_CdW_01dx.i - g2*n_CeW_01ex.i - 3.*g2*n_CuW_01ux.i);
+}
+void beta_CHWtildeB(double *f)
+{
+    const double CHBtilde = c.CHBtilde, CHWtilde = c.CHWtilde, CHWtildeB = c.CHWtildeB, CWtilde = c.CWtilde, g1 = c.g1, g1_2 = c.g1_2, g2 = c.g2, g2_2 = c.g2_2, lambda = c.lambda, tr_dD = c.tr_dD, tr_eE = c.tr_eE, tr_uU = c.tr_uU;
+    f[layout().C[iCHWtildeB].comp[0].re] = 2.*(g1*g2*CHBtilde + g1*g2*CHWtilde + (19./6.*g1_2 + 2./3.*g2_2 + 2.*lambda + 3.*tr_dD + tr_eE + 3.*tr_uU)*CHWtildeB + 3./2.*g1*g2_2*CWtilde - 3.*g2*n_CdB_01dx.i + g1*n_CdW_01dx.i - g2*n_CeB_01ex.i + 3.*g1*n_CeW_01ex.i + 3.*g2*n_CuB_01ux.i + 5.*g1*n_CuW_01ux.i);
+}
+void beta_CuH(double *f)
+{
+    const double CHB = c.CHB, CHBtilde = c.CHBtilde, CHD = c.CHD, CHG = c.CHG, CHGtilde = c.CHGtilde, CHW = c.CHW, CHWB = c.CHWB, CHWtilde = c.CHWtilde, CHWtildeB = c.CHWtildeB, CHbox = c.CHbox, g1 = c.g1, g1_2 = c.g1_2, g1_3 = c.g1_3, g2 = c.g2, g2_2 = c.g2_2, g2_3 = c.g2_3, g3 = c.g3, g3_2 = c.g3_2, lambda = c.lambda, tr_dD = c.tr_dD, tr_eE = c.tr_eE, tr_uU = c.tr_uU;
+    Mat a; Mat m;
+    SETM(a, (3.*g1*g2_2 - 5.*g1_3)*CuB[k] + (-35./12.*g1_2 - 27./4.*g2_2 - 8.*g3_2 + 24.*lambda + 9.*tr_dD + 3.*tr_eE + 9.*tr_uU)*CuH[k] + (5.*g1_2*g2 - 9.*g2_3)*CuW[k] - 4.*lambda*Clequ1_tr01ex[k] + 4.*Clequ1_tr01eEex[k] - 8.*lambda*Cqu1_tr12U[k] + 8.*Cqu1_tr12UuU[k] - 32./3.*lambda*Cqu8_tr12U[k] + 32./3.*Cqu8_tr12UuU[k] + 2.*lambda*Cquqd1_tr03dx_T[k] - 2.*Cquqd1_tr03dDdx_T[k] + 12.*lambda*Cquqd1_tr23dx[k] - 12.*Cquqd1_tr23dDdx[k] + 8./3.*lambda*Cquqd8_tr03dx_T[k] - 8./3.*Cquqd8_tr03dDdx_T[k])
+    SETM(m, (4.*g1_2 - 4.*lambda)*U[k] - 2.*UuU[k])
+    slot<1>(a, CHq1, m);
+    SETM(m, 6.*DdU[k] + (-4.*g1_2 + 12.*lambda)*U[k])
+    slot<1>(a, CHq3, m);
+    SETM(m, (g1_2 - 3.*g2_2 + 4.*lambda)*U[k] + 2.*UuU[k])
+    slotT<0>(a, CHu, m);
+    SETM(m, (3.*g2_2 - 4.*lambda)*D[k] - 2.*DdD[k])
+    slotT<0>(a, CHud_c_T, m);
+    SETM(m, -2.*U[k])
+    slot<1>(a, CdH_c_T_pDx, m);
+    SETM(m, -3./2.*Dd[k] + 11./2.*Uu[k])
+    slotT<0>(a, CuH, m);
+    SETM(m, -12.*g2*Dd[k] + 3.*g2*Uu[k])
+    slotT<0>(a, CuW, m);
+    { Mat x;
+      SETM(x, -CdH[k] - 6.*g2*CdW[k])
+      slot<1>(a, x, dU); }
+    { Mat x;
+      SETM(x, -5.*g1*CuB[k] - 16.*g3*CuG[k] + 5.*CuH[k] - 3.*g2*CuW[k])
+      slot<1>(a, x, uU); }
+    { Mat x;
+      SETM(x, -5.*g1*CuB[k] - 16.*g3*CuG[k])
+      slotT<0>(a, x, Uu); }
+    addz(a, 17./3.*g1_2*CHB + (3./2.*g1_2 - 3./2.*g2_2 + 2.*lambda)*CHD + 32.*g3_2*CHG + 9.*g2_2*CHW - g1*g2*CHWB + (10./3.*g2_2 - 4.*lambda)*CHbox - 4.*n_CHl3_01Eex.r + 4./3.*g2_2*n_CHl3_011.r - 12.*n_CHq3_01Ddx.r - 12.*n_CHq3_01Uux.r + 4.*g2_2*n_CHq3_011.r + 6.*n_CHud_01dUx.r + 6.*n_CuH_01ux.r + 6.*n_CHud_c_01uD.r + 6.*n_CdH_c_01D.r + 2.*n_CeH_c_01E.r, 17./3.*g1_2*CHBtilde + 32.*g3_2*CHGtilde + 9.*g2_2*CHWtilde - g1*g2*CHWtildeB - 4.*n_CHl3_01Eex.i + 4./3.*g2_2*n_CHl3_011.i - 12.*n_CHq3_01Ddx.i - 12.*n_CHq3_01Uux.i + 4.*g2_2*n_CHq3_011.i + 6.*n_CHud_01dUx.i + 6.*n_CuH_01ux.i + 6.*n_CHud_c_01uD.i + 6.*n_CdH_c_01D.i + 2.*n_CeH_c_01E.i, U);
+    addz(a, CHD - 6.*CHbox, 0., UuU);
+    store(f, iCuH, a);
+}
+void beta_CdH(double *f)
+{
+    const double CHB = c.CHB, CHBtilde = c.CHBtilde, CHD = c.CHD, CHG = c.CHG, CHGtilde = c.CHGtilde, CHW = c.CHW, CHWB = c.CHWB, CHWtilde = c.CHWtilde, CHWtildeB = c.CHWtildeB, CHbox = c.CHbox, g1 = c.g1, g1_2 = c.g1_2, g1_3 = c.g1_3, g2 = c.g2, g2_2 = c.g2_2, g2_3 = c.g2_3, g3 = c.g3, g3_2 = c.g3_2, lambda = c.lambda, tr_dD = c.tr_dD, tr_eE = c.tr_eE, tr_uU = c.tr_uU;
+    Mat a; Mat m;
+    SETM(a, (-3.*g1*g2_2 + g1_3)*CdB[k] + (-23./12.*g1_2 - 27./4.*g2_2 - 8.*g3_2 + 24.*lambda + 9.*tr_dD + 3.*tr_eE + 9.*tr_uU)*CdH[k] + (g1_2*g2 - 9.*g2_3)*CdW[k] + 4.*lambda*Cledq_c_tr01E_T[k] - 4.*Cledq_c_tr01EeE_T[k] - 8.*lambda*Cqd1_tr12D[k] + 8.*Cqd1_tr12DdD[k] - 32./3.*lambda*Cqd8_tr12D[k] + 32./3.*Cqd8_tr12DdD[k] + 12.*lambda*Cquqd1_tr01ux[k] - 12.*Cquqd1_tr01uUux[k] + 2.*lambda*Cquqd1_tr12u[k] - 2.*Cquqd1_tr12uUu[k] + 8./3.*lambda*Cquqd8_tr12u[k] - 8./3.*Cquqd8_tr12uUu[k])
+    SETM(m, (g1_2 + 3.*g2_2 - 4.*lambda)*D[k] - 2.*DdD[k])
+    slotT<0>(a, CHd, m);
+    SETM(m, (-2.*g1_2 + 4.*lambda)*D[k] + 2.*DdD[k])
+    slot<1>(a, CHq1, m);
+    SETM(m, (-2.*g1_2 + 12.*lambda)*D[k] + 6.*UuD[k])
+    slot<1>(a, CHq3, m);
+    SETM(m, (3.*g2_2 - 4.*lambda)*U[k] - 2.*UuU[k])
+    slotT<0>(a, CHud, m);
+    SETM(m, 11./2.*Dd[k] - 3./2.*Uu[k])
+    slotT<0>(a, CdH, m);
+    SETM(m, 3.*g2*Dd[k] - 12.*g2*Uu[k])
+    slotT<0>(a, CdW, m);
+    { Mat x;
+      SETM(x, g1*CdB[k] - 16.*g3*CdG[k] + 5.*CdH[k] - 3.*g2*CdW[k])
+      slot<1>(a, x, dD); }
+    { Mat x;
+      SETM(x, g1*CdB[k] - 16.*g3*CdG[k])
+      slotT<0>(a, x, Dd); }
+    { Mat x;
+      SETM(x, -CuH[k] - 6.*g2*CuW[k])
+      slot<1>(a, x, uD); }
+    { Mat x;
+      SETM(m, -2.*U[k])
+      setslotT<0>(x, CuH_c_T, m);
+      slot<1>(a, x, D); }
+    addz(a, 5./3.*g1_2*CHB + (3./2.*g1_2 - 3./2.*g2_2 + 2.*lambda)*CHD + 32.*g3_2*CHG + 9.*g2_2*CHW + g1*g2*CHWB + (10./3.*g2_2 - 4.*lambda)*CHbox - 4.*n_CHl3_01Eex.r + 4./3.*g2_2*n_CHl3_011.r - 12.*n_CHq3_01Ddx.r - 12.*n_CHq3_01Uux.r + 4.*g2_2*n_CHq3_011.r + 6.*n_CHud_01dUx.r + 6.*n_CdH_01dx.r + 2.*n_CeH_01ex.r + 6.*n_CHud_c_01uD.r + 6.*n_CuH_c_01U.r, 5./3.*g1_2*CHBtilde + 32.*g3_2*CHGtilde + 9.*g2_2*CHWtilde + g1*g2*CHWtildeB - 4.*n_CHl3_01Eex.i + 4./3.*g2_2*n_CHl3_011.i - 12.*n_CHq3_01Ddx.i - 12.*n_CHq3_01Uux.i + 4.*g2_2*n_CHq3_011.i + 6.*n_CHud_01dUx.i + 6.*n_CdH_01dx.i + 2.*n_CeH_01ex.i + 6.*n_CHud_c_01uD.i + 6.*n_CuH_c_01U.i, D);
+    addz(a, CHD - 6.*CHbox, 0., DdD);
+    store(f, iCdH, a);
+}
+void beta_CeH(double *f)
+{
+    const double CHB = c.CHB, CHBtilde = c.CHBtilde, CHD = c.CHD, CHW = c.CHW, CHWB = c.CHWB, CHWtilde = c.CHWtilde, CHWtildeB = c.CHWtildeB, CHbox = c.CHbox, g1 = c.g1, g1_2 = c.g1_2, g1_3 = c.g1_3, g2 = c.g2, g2_2 = c.g2_2, g2_3 = c.g2_3, lambda = c.lambda, tr_dD = c.tr_dD, tr_eE = c.tr_eE, tr_uU = c.tr_uU;
+    Mat a; Mat m;
+    SETM(a, (-3.*g1*g2_2 + 9.*g1_3)*CeB[k] + (-21./4.*g1_2 - 27./4.*g2_2 + 24.*lambda + 9.*tr_dD + 3.*tr_eE + 9.*tr_uU)*CeH[k] + (9.*g1_2*g2 - 9.*g2_3)*CeW[k] - 8.*lambda*Cle_tr12E[k] + 8.*Cle_tr12EeE[k] + 12.*lambda*Cledq_tr23Dx[k] - 12.*Cledq_tr23DdDx[k] - 12.*lambda*Clequ1_tr23ux[k] + 12.*Clequ1_tr23uUux[k])
+    SETM(m, (-3.*g1_2 + 3.*g2_2 - 4.*lambda)*E[k] - 2.*EeE[k])
+    slotT<0>(a, CHe, m);
+    SETM(m, (-6.*g1_2 + 4.*lambda)*E[k] + 2.*EeE[k])
+    slot<1>(a, CHl1, m);
+    SETM(m, (-6.*g1_2 + 12.*lambda)*E[k])
+    slot<1>(a, CHl3, m);
+    { Mat x;
+      SETM(x, 9.*g1*CeB[k] + 5.*CeH[k] - 3.*g2*CeW[k])
+      slot<1>(a, x, eE); }
+    { Mat x;
+      SETM(x, 9.*g1*CeB[k] + 11./2.*CeH[k] + 3.*g2*CeW[k])
+      slotT<0>(a, x, Ee); }
+    addz(a, 15.*g1_2*CHB + (3./2.*g1_2 - 3./2.*g2_2 + 2.*lambda)*CHD + 9.*g2_2*CHW - 3.*g1*g2*CHWB + (10./3.*g2_2 - 4.*lambda)*CHbox - 4.*n_CHl3_01Eex.r + 4./3.*g2_2*n_CHl3_011.r - 12.*n_CHq3_01Ddx.r - 12.*n_CHq3_01Uux.r + 4.*g2_2*n_CHq3_011.r + 6.*n_CHud_01dUx.r + 6.*n_CdH_01dx.r + 2.*n_CeH_01ex.r + 6.*n_CHud_c_01uD.r + 6.*n_CuH_c_01U.r, 15.*g1_2*CHBtilde + 9.*g2_2*CHWtilde - 3.*g1*g2*CHWtildeB - 4.*n_CHl3_01Eex.i + 4./3.*g2_2*n_CHl3_011.i - 12.*n_CHq3_01Ddx.i - 12.*n_CHq3_01Uux.i + 4.*g2_2*n_CHq3_011.i + 6.*n_CHud_01dUx.i + 6.*n_CdH_01dx.i + 2.*n_CeH_01ex.i + 6.*n_CHud_c_01uD.i + 6.*n_CuH_c_01U.i, E);
+    addz(a, CHD - 6.*CHbox, 0., EeE);
+    store(f, iCeH, a);
+}
+void beta_CeW(double *f)
+{
+    const double CHW = c.CHW, CHWB = c.CHWB, CHWtilde = c.CHWtilde, CHWtildeB = c.CHWtildeB, g1 = c.g1, g1_2 = c.g1_2, g2 = c.g2, g2_2 = c.g2_2, tr_dD = c.tr_dD, tr_eE = c.tr_eE, tr_uU = c.tr_uU;
+    Mat a; Mat m;
+    SETM(a, -1./2.*g1*g2*CeB[k] + (1./4.*g1_2 - 11./12.*g2_2 + 3.*tr_dD + tr_eE + 3.*tr_uU)*CeW[k] - 6.*g2*Clequ3_tr23ux[k])
+    SETM(m, 1./2.*Ee[k])
+    slotT<0>(a, CeW, m);
+    SETM(m, 2.*eE[k])
+    slot<1>(a, CeW, m);
+    addz(a, -g2*CHW + 3./2.*g1*CHWB, -g2*CHWtilde + 3./2.*g1*CHWtildeB, E);
+    store(f, iCeW, a);
+}
+void beta_CeB(double *f)
+{
+    const double CHB = c.CHB, CHBtilde = c.CHBtilde, CHWB = c.CHWB, CHWtildeB = c.CHWtildeB, g1 = c.g1, g1_2 = c.g1_2, g2 = c.g2, g2_2 = c.g2_2, tr_dD = c.tr_dD, tr_eE = c.tr_eE, tr_uU = c.tr_uU;
+    Mat a; Mat m;
+    SETM(a, (151./12.*g1_2 - 9./4.*g2_2 + 3.*tr_dD + tr_eE + 3.*tr_uU)*CeB[k] - 3./2.*g1*g2*CeW[k] + 10.*g1*Clequ3_tr23ux[k])
+    SETM(m, 5./2.*Ee[k])
+    slotT<0>(a, CeB, m);
+    SETM(m, 2.*eE[k])
+    slot<1>(a, CeB, m);
+    addz(a, 3.*g1*CHB - 3./2.*g2*CHWB, 3.*g1*CHBtilde - 3./2.*g2*CHWtildeB, E);
+    store(f, iCeB, a);
+}
+void beta_CuG(double *f)
+{
+    const double CG = c.CG, CGtilde = c.CGtilde, CHG = c.CHG, CHGtilde = c.CHGtilde, g1 = c.g1, g1_2 = c.g1_2, g2 = c.g2, g2_2 = c.g2_2, g3 = c.g3, g3_2 = c.g3_2, tr_dD = c.tr_dD, tr_eE = c.tr_eE, tr_uU = c.tr_uU;
+    Mat a; Mat m;
+    SETM(a, 10./3.*g1*g3*CuB[k] + (-19./36.*g1_2 - 9./4.*g2_2 - 17./3.*g3_2 + 3.*tr_dD + tr_eE + 3.*tr_uU)*CuG[k] + 6.*g2*g3*CuW[k] - g3*Cquqd1_tr03dx_T[k] + 1./6.*g3*Cquqd8_tr03dx_T[k])
+    SETM(m, -dU[k])
+    slot<1>(a, CdG, m);
+    SETM(m, -3./2.*Dd[k] + 5./2.*Uu[k])
+    slotT<0>(a, CuG, m);
+    SETM(m, 2.*uU[k])
+    slot<1>(a, CuG, m);
+    addz(a, 9.*g3_2*CG - 4.*g3*CHG, 9.*g3_2*CGtilde - 4.*g3*CHGtilde, U);
+    store(f, iCuG, a);
+}
+void beta_CuW(double *f)
+{
+    const double CHW = c.CHW, CHWB = c.CHWB, CHWtilde = c.CHWtilde, CHWtildeB = c.CHWtildeB, g1 = c.g1, g1_2 = c.g1_2, g2 = c.g2, g2_2 = c.g2_2, g3 = c.g3, g3_2 = c.g3_2, tr_dD = c.tr_dD, tr_eE = c.tr_eE, tr_uU = c.tr_uU;
+    Mat a; Mat m;
+    SETM(a, -1./6.*g1*g2*CuB[k] + 8./3.*g2*g3*CuG[k] + (-19./36.*g1_2 - 11./12.*g2_2 + 8./3.*g3_2 + 3.*tr_dD + tr_eE + 3.*tr_uU)*CuW[k] - 2.*g2*Clequ3_tr01ex[k] + 1./4.*g2*Cquqd1_tr03dx_T[k] + 1./3.*g2*Cquqd8_tr03dx_T[k])
+    SETM(m, -dU[k])
+    slot<1>(a, CdW, m);
+    SETM(m, 5./2.*Dd[k] + 1./2.*Uu[k])
+    slotT<0>(a, CuW, m);
+    SETM(m, 2.*uU[k])
+    slot<1>(a, CuW, m);
+    addz(a, -g2*CHW + 5./6.*g1*CHWB, -g2*CHWtilde + 5./6.*g1*CHWtildeB, U);
+    store(f, iCuW, a);
+}
+void beta_CuB(double *f)
+{
+    const double CHB = c.CHB, CHBtilde = c.CHBtilde, CHWB = c.CHWB, CHWtildeB = c.CHWtildeB, g1 = c.g1, g1_2 = c.g1_2, g2 = c.g2, g2_2 = c.g2_2, g3 = c.g3, g3_2 = c.g3_2, tr_dD = c.tr_dD, tr_eE = c.tr_eE, tr_uU = c.tr_uU;
+    Mat a; Mat m;
+    SETM(a, (313./36.*g1_2 - 9./4.*g2_2 + 8./3.*g3_2 + 3.*tr_dD + tr_eE + 3.*tr_uU)*CuB[k] + 40./9.*g1*g3*CuG[k] - 1./2.*g1*g2*CuW[k] - 6.*g1*Clequ3_tr01ex[k] + 1./12.*g1*Cquqd1_tr03dx_T[k] + 1./9.*g1*Cquqd8_tr03dx_T[k])
+    SETM(m, -dU[k])
+    slot<1>(a, CdB, m);
+    SETM(m, -3./2.*Dd[k] + 5./2.*Uu[k])
+    slotT<0>(a, CuB, m);
+    SETM(m, 2.*uU[k])
+    slot<1>(a, CuB, m);
+    addz(a, -5./3.*g1*CHB + 3./2.*g2*CHWB, -5./3.*g1*CHBtilde + 3./2.*g2*CHWtildeB, U);
+    store(f, iCuB, a);
+}
+void beta_CdG(double *f)
+{
+    const double CG = c.CG, CGtilde = c.CGtilde, CHG = c.CHG, CHGtilde = c.CHGtilde, g1 = c.g1, g1_2 = c.g1_2, g2 = c.g2, g2_2 = c.g2_2, g3 = c.g3, g3_2 = c.g3_2, tr_dD = c.tr_dD, tr_eE = c.tr_eE, tr_uU = c.tr_uU;
+    Mat a; Mat m;
+    SETM(a, -2./3.*g1*g3*CdB[k] + (-31./36.*g1_2 - 9./4.*g2_2 - 17./3.*g3_2 + 3.*tr_dD + tr_eE + 3.*tr_uU)*CdG[k] + 6.*g2*g3*CdW[k] - g3*Cquqd1_tr12u[k] + 1./6.*g3*Cquqd8_tr12u[k])
+    SETM(m, 5./2.*Dd[k] - 3./2.*Uu[k])
+    slotT<0>(a, CdG, m);
+    SETM(m, 2.*dD[k])
+    slot<1>(a, CdG, m);
+    SETM(m, -uD[k])
+    slot<1>(a, CuG, m);
+    addz(a, 9.*g3_2*CG - 4.*g3*CHG, 9.*g3_2*CGtilde - 4.*g3*CHGtilde, D);
+    store(f, iCdG, a);
+}
+void beta_CdW(double *f)
+{
+    const double CHW = c.CHW, CHWB = c.CHWB, CHWtilde = c.CHWtilde, CHWtildeB = c.CHWtildeB, g1 = c.g1, g1_2 = c.g1_2, g2 = c.g2, g2_2 = c.g2_2, g3 = c.g3, g3_2 = c.g3_2, tr_dD = c.tr_dD, tr_eE = c.tr_eE, tr_uU = c.tr_uU;
+    Mat a; Mat m;
+    SETM(a, 5./6.*g1*g2*CdB[k] + 8./3.*g2*g3*CdG[k] + (-31./36.*g1_2 - 11./12.*g2_2 + 8./3.*g3_2 + 3.*tr_dD + tr_eE + 3.*tr_uU)*CdW[k] + 1./4.*g2*Cquqd1_tr12u[k] + 1./3.*g2*Cquqd8_tr12u[k])
+    SETM(m, 1./2.*Dd[k] + 5./2.*Uu[k])
+    slotT<0>(a, CdW, m);
+    SETM(m, 2.*dD[k])
+    slot<1>(a, CdW, m);
+    SETM(m, -uD[k])
+    slot<1>(a, CuW, m);
+    addz(a, -g2*CHW + 1./6.*g1*CHWB, -g2*CHWtilde + 1./6.*g1*CHWtildeB, D);
+    store(f, iCdW, a);
+}
+void beta_CdB(double *f)
+{
+    const double CHB = c.CHB, CHBtilde = c.CHBtilde, CHWB = c.CHWB, CHWtildeB = c.CHWtildeB, g1 = c.g1, g1_2 = c.g1_2, g2 = c.g2, g2_2 = c.g2_2, g3 = c.g3, g3_2 = c.g3_2, tr_dD = c.tr_dD, tr_eE = c.tr_eE, tr_uU = c.tr_uU;
+    Mat a; Mat m;
+    SETM(a, (253./36.*g1_2 - 9./4.*g2_2 + 8./3.*g3_2 + 3.*tr_dD + tr_eE + 3.*tr_uU)*CdB[k] - 8./9.*g1*g3*CdG[k] + 5./2.*g1*g2*CdW[k] - 5./12.*g1*Cquqd1_tr12u[k] - 5./9.*g1*Cquqd8_tr12u[k])
+    SETM(m, 5./2.*Dd[k] - 3./2.*Uu[k])
+    slotT<0>(a, CdB, m);
+    SETM(m, 2.*dD[k])
+    slot<1>(a, CdB, m);
+    SETM(m, -uD[k])
+    slot<1>(a, CuB, m);
+    addz(a, 1./3.*g1*CHB - 3./2.*g2*CHWB, 1./3.*g1*CHBtilde - 3./2.*g2*CHWtildeB, D);
+    store(f, iCdB, a);
+}
+void beta_CHl1(double *f)
+{
+    const double CHD = c.CHD, CHbox = c.CHbox, g1_2 = c.g1_2, tr_dD = c.tr_dD, tr_eE = c.tr_eE, tr_uU = c.tr_uU;
+    Mat a; Mat m;
+    SETM(a, (1./6.*g1_2 + 3.*tr_dD + tr_eE + 3.*tr_uU)*CHl1[k] - 1./3.*g1_2*Cld_tr231[k] + 3.*Cld_tr23dDx[k] - 1./3.*g1_2*Cle_tr231[k] + Cle_tr23eEx[k] - 1./3.*g1_2*Cll_tr121[k] - Cll_tr12Ee[k] - 2./3.*g1_2*Cll_tr231[k] - 2.*Cll_tr23Eex[k] + 1./3.*g1_2*Clq1_tr231[k] - 3.*Clq1_tr23Ddx[k] + 3.*Clq1_tr23Uux[k] + 2./3.*g1_2*Clu_tr231[k] - 3.*Clu_tr23uUx[k])
+    SETM(m, -1./2.*E[k])
+    slotT<0>(a, CHe_re, m);
+    { Mat x;
+      SETM(x, 2.*CHl1[k] + 9./2.*CHl3[k])
+      slotT<0>(a, x, Ee); }
+    addz1(a, -1./12.*g1_2*CHD - 1./12.*g1_2*CHbox + 1./3.*g1_2*n_CHd_011.r + 1./3.*g1_2*n_CHe_011.r + 1./3.*g1_2*n_CHl1_011.r - 1./3.*g1_2*n_CHq1_011.r - 2./3.*g1_2*n_CHu_011.r, 1./3.*g1_2*n_CHd_011.i + 1./3.*g1_2*n_CHe_011.i + 1./3.*g1_2*n_CHl1_011.i - 1./3.*g1_2*n_CHq1_011.i - 2./3.*g1_2*n_CHu_011.i);
+    addz(a, -1./4.*CHD - 1./4.*CHbox, 0., Ee);
+    store(f, iCHl1, a);
+}
+void beta_CHl3(double *f)
+{
+    const double CHbox = c.CHbox, g2_2 = c.g2_2, tr_dD = c.tr_dD, tr_eE = c.tr_eE, tr_uU = c.tr_uU;
+    Mat a;
+    SETM(a, (-17./6.*g2_2 + 3.*tr_dD + tr_eE + 3.*tr_uU)*CHl3[k] + 1./3.*g2_2*Cll_tr121[k] - Cll_tr12Ee[k] + g2_2*Clq3_tr231[k] - 3.*Clq3_tr23Ddx[k] - 3.*Clq3_tr23Uux[k])
+    { Mat x;
+      SETM(x, 3./2.*CHl1[k] + CHl3[k])
+      slotT<0>(a, x, Ee); }
+    addz1(a, 1./12.*g2_2*CHbox + 1./3.*g2_2*n_CHl3_011.r + g2_2*n_CHq3_011.r, 1./3.*g2_2*n_CHl3_011.i + g2_2*n_CHq3_011.i);
+    addz(a, -1./4.*CHbox, 0., Ee);
+    store(f, iCHl3, a);
+}
+void beta_CHe(double *f)
+{
+    const double CHD = c.CHD, CHbox = c.CHbox, g1_2 = c.g1_2, tr_dD = c.tr_dD, tr_eE = c.tr_eE, tr_uU = c.tr_uU;
+    Mat a; Mat m;
+    SETM(a, (1./6.*g1_2 + 3.*tr_dD + tr_eE + 3.*tr_uU)*CHe[k] - 1./3.*g1_2*Ced_tr231[k] + 3.*Ced_tr23dDx[k] - 4./3.*g1_2*Cee_tr231[k] + 4.*Cee_tr23eEx[k] + 2./3.*g1_2*Ceu_tr231[k] - 3.*Ceu_tr23uUx[k] - 1./3.*g1_2*Cle_tr011[k] - Cle_tr01Eex[k] + 1./3.*g1_2*Cqe_tr011[k] - 3.*Cqe_tr01Ddx[k] + 3.*Cqe_tr01Uux[k])
+    SETM(m, 4.*eE[k])
+    slotT<0>(a, CHe, m);
+    SETM(m, -E[k])
+    slot<1>(a, CHl1_pex, m);
+    addz1(a, -1./6.*g1_2*CHD - 1./6.*g1_2*CHbox + 2./3.*g1_2*n_CHd_011.r + 2./3.*g1_2*n_CHe_011.r + 2./3.*g1_2*n_CHl1_011.r - 2./3.*g1_2*n_CHq1_011.r - 4./3.*g1_2*n_CHu_011.r, 2./3.*g1_2*n_CHd_011.i + 2./3.*g1_2*n_CHe_011.i + 2./3.*g1_2*n_CHl1_011.i - 2./3.*g1_2*n_CHq1_011.i - 4./3.*g1_2*n_CHu_011.i);
+    addz(a, 1./2.*CHD + 1./2.*CHbox, 0., eE);
+    store(f, iCHe, a);
+}
+void beta_CHq1(double *f)
+{
+    const double CHD = c.CHD, CHbox = c.CHbox, g1_2 = c.g1_2, tr_dD = c.tr_dD, tr_eE = c.tr_eE, tr_uU = c.tr_uU;
+    Mat a; Mat m;
+    SETM(a, (1./6.*g1_2 + 3.*tr_dD + tr_eE + 3.*tr_uU)*CHq1[k] + 9./2.*CHq3_pDdx[k] - 9./2.*CHq3_pUux[k] - 1./3.*g1_2*Clq1_tr011[k] - Clq1_tr01Eex[k] - 1./3.*g1_2*Cqd1_tr231[k] + 3.*Cqd1_tr23dDx[k] - 1./3.*g1_2*Cqe_tr231[k] + Cqe_tr23eEx[k] + 1./9.*g1_2*Cqq1_tr121[k] - Cqq1_tr12Dd[k] + Cqq1_tr12Uu[k] + 2./3.*g1_2*Cqq1_tr231[k] - 6.*Cqq1_tr23Ddx[k] + 6.*Cqq1_tr23Uux[k] + 1./3.*g1_2*Cqq3_tr121[k] - 3.*Cqq3_tr12Dd[k] + 3.*Cqq3_tr12Uu[k] + 2./3.*g1_2*Cqu1_tr231[k] - 3.*Cqu1_tr23uUx[k])
+    SETM(m, -1./2.*D[k])
+    slotT<0>(a, CHd_rd, m);
+    SETM(m, 2.*Dd[k] + 2.*Uu[k])
+    slotT<0>(a, CHq1, m);
+    SETM(m, -1./2.*U[k])
+    slotT<0>(a, CHu_ru, m);
+    addz1(a, 1./36.*g1_2*CHD + 1./36.*g1_2*CHbox - 1./9.*g1_2*n_CHd_011.r - 1./9.*g1_2*n_CHe_011.r - 1./9.*g1_2*n_CHl1_011.r + 1./9.*g1_2*n_CHq1_011.r + 2./9.*g1_2*n_CHu_011.r, -1./9.*g1_2*n_CHd_011.i - 1./9.*g1_2*n_CHe_011.i - 1./9.*g1_2*n_CHl1_011.i + 1./9.*g1_2*n_CHq1_011.i + 2./9.*g1_2*n_CHu_011.i);
+    addz(a, -1./4.*CHD - 1./4.*CHbox, 0., Dd);
+    addz(a, 1./4.*CHD + 1./4.*CHbox, 0., Uu);
+    store(f, iCHq1, a);
+}
+void beta_CHq3(double *f)
+{
+    const double CHbox = c.CHbox, g2_2 = c.g2_2, tr_dD = c.tr_dD, tr_eE = c.tr_eE, tr_uU = c.tr_uU;
+    Mat a; Mat m;
+    SETM(a, (-17./6.*g2_2 + 3.*tr_dD + tr_eE + 3.*tr_uU)*CHq3[k] + CHq3_pDdx[k] + CHq3_pUux[k] + 1./3.*g2_2*Clq3_tr011[k] - Clq3_tr01Eex[k] + 1./3.*g2_2*Cqq1_tr121[k] - Cqq1_tr12Dd[k] - Cqq1_tr12Uu[k] - 1./3.*g2_2*Cqq3_tr121[k] + Cqq3_tr12Dd[k] + Cqq3_tr12Uu[k] + 2.*g2_2*Cqq3_tr231[k] - 6.*Cqq3_tr23Ddx[k] - 6.*Cqq3_tr23Uux[k])
+    SETM(m, 3./2.*Dd[k] - 3./2.*Uu[k])
+    slotT<0>(a, CHq1, m);
+    addz1(a, 1./12.*g2_2*CHbox + 1./3.*g2_2*n_CHl3_011.r + g2_2*n_CHq3_011.r, 1./3.*g2_2*n_CHl3_011.i + g2_2*n_CHq3_011.i);
+    addz(a, -1./4.*CHbox, 0., Dd);
+    addz(a, -1./4.*CHbox, 0., Uu);
+    store(f, iCHq3, a);
+}
+void beta_CHu(double *f)
+{
+    const double CHD = c.CHD, CHbox = c.CHbox, g1_2 = c.g1_2, tr_dD = c.tr_dD, tr_eE = c.tr_eE, tr_uU = c.tr_uU;
+    Mat a; Mat m;
+    SETM(a, (1./6.*g1_2 + 3.*tr_dD + tr_eE + 3.*tr_uU)*CHu[k] - 1./3.*g1_2*Ceu_tr011[k] + Ceu_tr01eEx[k] - 1./3.*g1_2*Clu_tr011[k] - Clu_tr01Eex[k] + 1./3.*g1_2*Cqu1_tr011[k] - 3.*Cqu1_tr01Ddx[k] + 3.*Cqu1_tr01Uux[k] - 1./3.*g1_2*Cud1_tr231[k] + 3.*Cud1_tr23dDx[k] + 4./9.*g1_2*Cuu_tr121[k] - 2.*Cuu_tr12uU[k] + 4./3.*g1_2*Cuu_tr231[k] - 6.*Cuu_tr23uUx[k])
+    SETM(m, -U[k])
+    slot<1>(a, CHq1_pux, m);
+    SETM(m, 4.*uU[k])
+    slotT<0>(a, CHu, m);
+    slot<1>(a, CHud, dU);
+    addz1(a, 1./9.*g1_2*CHD + 1./9.*g1_2*CHbox - 4./9.*g1_2*n_CHd_011.r - 4./9.*g1_2*n_CHe_011.r - 4./9.*g1_2*n_CHl1_011.r + 4./9.*g1_2*n_CHq1_011.r + 8./9.*g1_2*n_CHu_011.r, -4./9.*g1_2*n_CHd_011.i - 4./9.*g1_2*n_CHe_011.i - 4./9.*g1_2*n_CHl1_011.i + 4./9.*g1_2*n_CHq1_011.i + 8./9.*g1_2*n_CHu_011.i);
+    addz(a, -1./2.*CHD - 1./2.*CHbox, 0., uU);
+    store(f, iCHu, a);
+}
+void beta_CHd(double *f)
+{
+    const double CHD = c.CHD, CHbox = c.CHbox, g1_2 = c.g1_2, tr_dD = c.tr_dD, tr_eE = c.tr_eE, tr_uU = c.tr_uU;
+    Mat a; Mat m;
+    SETM(a, (1./6.*g1_2 + 3.*tr_dD + tr_eE + 3.*tr_uU)*CHd[k] - 2./9.*g1_2*Cdd_tr121[k] + 2.*Cdd_tr12dD[k] - 2./3.*g1_2*Cdd_tr231[k] + 6.*Cdd_tr23dDx[k] - 1./3.*g1_2*Ced_tr011[k] + Ced_tr01eEx[k] - 1./3.*g1_2*Cld_tr011[k] - Cld_tr01Eex[k] + 1./3.*g1_2*Cqd1_tr011[k] - 3.*Cqd1_tr01Ddx[k] + 3.*Cqd1_tr01Uux[k] + 2./3.*g1_2*Cud1_tr011[k] - 3.*Cud1_tr01uUx[k])
+    SETM(m, 4.*dD[k])
+    slotT<0>(a, CHd, m);
+    SETM(m, -D[k])
+    slot<1>(a, CHq1_pdx, m);
+    SETM(m, -dU[k])
+    slotT<0>(a, CHud, m);
+    addz1(a, -1./18.*g1_2*CHD - 1./18.*g1_2*CHbox + 2./9.*g1_2*n_CHd_011.r + 2./9.*g1_2*n_CHe_011.r + 2./9.*g1_2*n_CHl1_011.r - 2./9.*g1_2*n_CHq1_011.r - 4./9.*g1_2*n_CHu_011.r, 2./9.*g1_2*n_CHd_011.i + 2./9.*g1_2*n_CHe_011.i + 2./9.*g1_2*n_CHl1_011.i - 2./9.*g1_2*n_CHq1_011.i - 4./9.*g1_2*n_CHu_011.i);
+    addz(a, 1./2.*CHD + 1./2.*CHbox, 0., dD);
+    store(f, iCHd, a);
+}
+void beta_CHud(double *f)
+{
+    const double CHD = c.CHD, CHbox = c.CHbox, g1_2 = c.g1_2, tr_dD = c.tr_dD, tr_eE = c.tr_eE, tr_uU = c.tr_uU;
+    Mat a; Mat m;
+    SETM(a, (-3.*g1_2 + 6.*tr_dD + 2.*tr_eE + 6.*tr_uU)*CHud[k] + 4.*Cud1_tr12uD[k] + 16./3.*Cud8_tr12uD[k])
+    SETM(m, -2.*uD[k])
+    slotT<0>(a, CHd, m);
+    SETM(m, 2.*uD[k])
+    slot<1>(a, CHu, m);
+    SETM(m, 3.*uU[k])
+    slotT<0>(a, CHud, m);
+    SETM(m, 3.*dD[k])
+    slot<1>(a, CHud, m);
+    addz(a, -CHD + 2.*CHbox, 0., uD);
+    store(f, iCHud, a);
+}
+void beta_Cll(double *f)
+{
+    const double g1_2 = c.g1_2, g2_2 = c.g2_2;
+    Mat a; Mat m;
+    Ten b;
+    Ten s;
+    SETT(b, (3./4.*g1_2 - 3./4.*g2_2)*Cll[k])
+    SETM(m, -1./4.*e[k])
+    slot<3>(b, Cle_sEx, m);
+    SETM(m, 1./2.*Ee[k])
+    slotT<0>(b, Cll, m);
+    SETM(a, -1./4.*CHl1[k] + 1./4.*CHl3[k])
+    outer(b, a, Ee);
+    SETM(a, -1./12.*g1_2*CHl1[k] - 1./12.*g2_2*CHl3[k] + 1./6.*g1_2*Cld_tr231[k] + 1./6.*g1_2*Cle_tr231[k] + (1./6.*g1_2 - 1./6.*g2_2)*Cll_tr121[k] + 1./3.*g1_2*Cll_tr231[k] - 1./6.*g1_2*Clq1_tr231[k] - 1./2.*g2_2*Clq3_tr231[k] - 1./3.*g1_2*Clu_tr231[k])
+    outer1(b, a);
+    zero(s);
+    SETM(a, -1./2.*CHl3_T[k])
+    outer(s, Ee, a);
+    SETM(a, 1./6.*g2_2*CHl3_T[k] + 1./3.*g2_2*Cll_tr121_T[k] + g2_2*Clq3_tr231_T[k])
+    outer1r(s, a);
+    permute<0, 3, 1, 2>(b, s);
+    SETT(s, 3./2.*g2_2*Cll[k])
+    permute<0, 3, 2, 1>(b, s);
+    store(f, iCll, b);
+}
+void beta_Cqq1(double *f)
+{
+    const double g1_2 = c.g1_2, g2_2 = c.g2_2, g3_2 = c.g3_2;
+    Mat a; Mat m;
+    Ten b;
+    Ten s;
+    SETT(b, 1./24.*Cqd8_sDx_td[k] + (1./12.*g1_2 - 1./2.*g3_2)*Cqq1[k] + 9./4.*g2_2*Cqq3[k] + 1./24.*Cqu8_sUx_tu[k] + 1./48.*Cquqd8_ru_td[k])
+    SETM(m, 1./2.*Dd[k] + 1./2.*Uu[k])
+    slotT<0>(b, Cqq1, m);
+    SETM(m, -1./4.*u[k])
+    slot<3>(b, Cqu1_sUx, m);
+    { Ten x;
+      SETT(x, -1./4.*Cqd1_sDx[k] - 1./8.*Cquqd1_ru[k])
+      slot<3>(b, x, d); }
+    SETM(a, 1./4.*CHq1[k])
+    outer(b, a, Uu);
+    SETM(a, -1./4.*CHq1[k])
+    outer(b, a, Dd);
+    SETM(a, 1./36.*g1_2*CHq1[k] - 1./18.*g1_2*Clq1_tr011[k] - 1./18.*g1_2*Cqd1_tr231[k] - 1./36.*g3_2*Cqd8_tr231[k] - 1./18.*g1_2*Cqe_tr231[k] + (1./54.*g1_2 - 1./9.*g3_2)*Cqq1_tr121[k] + 1./9.*g1_2*Cqq1_tr231[k] + (1./18.*g1_2 - 1./3.*g3_2)*Cqq3_tr121[k] + 1./9.*g1_2*Cqu1_tr231[k] - 1./36.*g3_2*Cqu8_tr231[k])
+    outer1(b, a);
+    zero(s);
+    SETM(a, 1./24.*g3_2*Cqd8_tr231_T[k] + 1./6.*g3_2*Cqq1_tr121_T[k] + 1./2.*g3_2*Cqq3_tr121_T[k] + 1./24.*g3_2*Cqu8_tr231_T[k])
+    outer1r(s, a);
+    permute<0, 3, 1, 2>(b, s);
+    SETT(s, -1./16.*Cqd8_sDx_td[k] + 3./4.*g3_2*Cqq1[k] + 9./4.*g3_2*Cqq3[k] - 1./16.*Cqu8_sUx_tu[k] + 1./16.*Cquqd8_ru_td[k])
+    permute<0, 3, 2, 1>(b, s);
+    store(f, iCqq1, b);
+}
+void beta_Cqq3(double *f)
+{
+    const double g1_2 = c.g1_2, g2_2 = c.g2_2, g3_2 = c.g3_2;
+    Mat a; Mat m;
+    Ten b;
+    Ten s;
+    SETT(b, 3./4.*g2_2*Cqq1[k] + (1./12.*g1_2 - 3./2.*g2_2 - 1./2.*g3_2)*Cqq3[k] - 1./48.*Cquqd8_ru_td[k])
+    SETM(m, 1./2.*Dd[k] + 1./2.*Uu[k])
+    slotT<0>(b, Cqq3, m);
+    SETM(m, 1./8.*u[k])
+    slot<1>(b, Cquqd1_td, m);
+    SETM(a, -1./4.*CHq3[k])
+    outer(b, a, Uu);
+    SETM(a, -1./4.*CHq3[k])
+    outer(b, a, Dd);
+    SETM(a, 1./12.*g2_2*CHq3[k] + 1./6.*g2_2*Clq3_tr011[k] + 1./6.*g2_2*Cqq1_tr121[k] - 1./6.*g2_2*Cqq3_tr121[k] + g2_2*Cqq3_tr231[k])
+    outer1(b, a);
+    zero(s);
+    SETM(a, 1./24.*g3_2*Cqd8_tr231_T[k] + 1./6.*g3_2*Cqq1_tr121_T[k] + 1./2.*g3_2*Cqq3_tr121_T[k] + 1./24.*g3_2*Cqu8_tr231_T[k])
+    outer1r(s, a);
+    permute<0, 3, 1, 2>(b, s);
+    SETT(s, -1./16.*Cqd8_sDx_td[k] + 3./4.*g3_2*Cqq1[k] - 3./4.*g3_2*Cqq3[k] - 1./16.*Cqu8_sUx_tu[k] - 1./16.*Cquqd8_ru_td[k])
+    permute<0, 3, 2, 1>(b, s);
+    store(f, iCqq3, b);
+}
+void beta_Clq1(double *f)
+{
+    const double g1_2 = c.g1_2, g2_2 = c.g2_2;
+    Mat a; Mat m;
+    Ten b;
+    Ten s;
+    SETT(b, -1./2.*g1_2*Clq1[k] + 9./2.*g2_2*Clq3[k])
+    SETM(m, 1./2.*Ee[k])
+    slotT<0>(b, Clq1, m);
+    SETM(m, 1./2.*Dd[k] + 1./2.*Uu[k])
+    slotT<2>(b, Clq1, m);
+    { Ten x;
+      SETM(m, -1./2.*d[k])
+      setslot<3>(x, Cld, m);
+      slotT<2>(b, x, D); }
+    { Ten x;
+      SETT(x, 1./4.*Cledq_sDx[k] + 1./4.*Clequ1_tu[k] - 3.*Clequ3_tu[k])
+      slot<1>(b, x, e); }
+    { Ten x;
+      SETM(m, -1./2.*U[k])
+      setslotT<2>(x, Clu, m);
+      slot<3>(b, x, u); }
+    SETM(a, -1./2.*CHq1[k])
+    outer(b, Ee, a);
+    SETM(a, -1./6.*g1_2*CHq1[k] + 1./3.*g1_2*Clq1_tr011[k] + 1./3.*g1_2*Cqd1_tr231[k] + 1./3.*g1_2*Cqe_tr231[k] - 1./9.*g1_2*Cqq1_tr121[k] - 2./3.*g1_2*Cqq1_tr231[k] - 1./3.*g1_2*Cqq3_tr121[k] - 2./3.*g1_2*Cqu1_tr231[k])
+    outer1r(b, a);
+    SETM(a, 1./2.*CHl1[k])
+    outer(b, a, Uu);
+    SETM(a, -1./2.*CHl1[k])
+    outer(b, a, Dd);
+    SETM(a, 1./18.*g1_2*CHl1[k] - 1./9.*g1_2*Cld_tr231[k] - 1./9.*g1_2*Cle_tr231[k] - 1./9.*g1_2*Cll_tr121[k] - 2./9.*g1_2*Cll_tr231[k] + 1./9.*g1_2*Clq1_tr231[k] + 2./9.*g1_2*Clu_tr231[k])
+    outer1(b, a);
+    SETM(m, -1./2.*e[k])
+    setslot<3>(s, Cqe_sEx, m);
+    permute<2, 3, 0, 1>(b, s);
+    store(f, iClq1, b);
+}
+void beta_Clq3(double *f)
+{
+    const double g1_2 = c.g1_2, g2_2 = c.g2_2;
+    Mat a; Mat m;
+    Ten b;
+    SETT(b, 3./2.*g2_2*Clq1[k] + (-1./2.*g1_2 - 3.*g2_2)*Clq3[k])
+    SETM(m, 1./2.*Ee[k])
+    slotT<0>(b, Clq3, m);
+    SETM(m, 1./2.*Dd[k] + 1./2.*Uu[k])
+    slotT<2>(b, Clq3, m);
+    { Ten x;
+      SETT(x, 1./4.*Cledq_sDx[k] - 1./4.*Clequ1_tu[k] + 3.*Clequ3_tu[k])
+      slot<1>(b, x, e); }
+    SETM(a, -1./2.*CHq3[k])
+    outer(b, Ee, a);
+    SETM(a, 1./6.*g2_2*CHq3[k] + 1./3.*g2_2*Clq3_tr011[k] + 1./3.*g2_2*Cqq1_tr121[k] - 1./3.*g2_2*Cqq3_tr121[k] + 2.*g2_2*Cqq3_tr231[k])
+    outer1r(b, a);
+    SETM(a, -1./2.*CHl3[k])
+    outer(b, a, Uu);
+    SETM(a, -1./2.*CHl3[k])
+    outer(b, a, Dd);
+    SETM(a, 1./6.*g2_2*CHl3[k] + 1./3.*g2_2*Cll_tr121[k] + g2_2*Clq3_tr231[k])
+    outer1(b, a);
+    store(f, iClq3, b);
+}
+void beta_Cee(double *f)
+{
+    const double g1_2 = c.g1_2;
+    Mat a; Mat m;
+    Ten b;
+    SETT(b, 3./2.*g1_2*Cee[k])
+    SETM(m, 1./2.*eE[k])
+    slotT<0>(b, Cee, m);
+    SETM(m, -1./4.*E[k])
+    slot<1>(b, Cle_pex, m);
+    SETM(a, 1./4.*CHe[k])
+    outer(b, a, eE);
+    SETM(a, -1./12.*g1_2*CHe[k] + 1./6.*g1_2*Ced_tr231[k] + 2./3.*g1_2*Cee_tr231[k] - 1./3.*g1_2*Ceu_tr231[k] + 1./6.*g1_2*Cle_tr011[k] - 1./6.*g1_2*Cqe_tr011[k])
+    outer1(b, a);
+    store(f, iCee, b);
+}
+void beta_Cuu(double *f)
+{
+    const double g1_2 = c.g1_2, g3_2 = c.g3_2;
+    Mat a; Mat m;
+    Ten b;
+    Ten s;
+    SETT(b, 1./12.*Cqu8_pux_rU[k] + (4./3.*g1_2 - 1./2.*g3_2)*Cuu[k])
+    SETM(m, -1./2.*u[k])
+    slotT<0>(b, Cqu1_rU, m);
+    slotT<0>(b, Cuu, uU);
+    SETM(a, -1./2.*CHu[k])
+    outer(b, a, uU);
+    SETM(a, 1./9.*g1_2*CHu[k] - 2./9.*g1_2*Ceu_tr011[k] - 2./9.*g1_2*Clu_tr011[k] + 2./9.*g1_2*Cqu1_tr011[k] - 1./18.*g3_2*Cqu8_tr011[k] - 2./9.*g1_2*Cud1_tr231[k] - 1./36.*g3_2*Cud8_tr231[k] + (8./27.*g1_2 - 1./9.*g3_2)*Cuu_tr121[k] + 8./9.*g1_2*Cuu_tr231[k])
+    outer1(b, a);
+    zero(s);
+    SETM(a, 1./6.*g3_2*Cqu8_tr011_T[k] + 1./12.*g3_2*Cud8_tr231_T[k] + 1./3.*g3_2*Cuu_tr121_T[k])
+    outer1r(s, a);
+    permute<0, 3, 1, 2>(b, s);
+    SETT(s, -1./4.*Cqu8_pux_rU[k] + 3./2.*g3_2*Cuu[k])
+    permute<0, 3, 2, 1>(b, s);
+    store(f, iCuu, b);
+}
+void beta_Cdd(double *f)
+{
+    const double g1_2 = c.g1_2, g3_2 = c.g3_2;
+    Mat a; Mat m;
+    Ten b;
+    Ten s;
+    SETT(b, (1./3.*g1_2 - 1./2.*g3_2)*Cdd[k])
+    slotT<0>(b, Cdd, dD);
+    { Ten x;
+      SETT(x, 1./12.*Cqd8_rD[k])
+      SETM(m, -1./2.*D[k])
+      slot<1>(x, Cqd1, m);
+      slotT<0>(b, x, d); }
+    SETM(a, 1./2.*CHd[k])
+    outer(b, a, dD);
+    SETM(a, -1./18.*g1_2*CHd[k] + (2./27.*g1_2 - 1./9.*g3_2)*Cdd_tr121[k] + 2./9.*g1_2*Cdd_tr231[k] + 1./9.*g1_2*Ced_tr011[k] + 1./9.*g1_2*Cld_tr011[k] - 1./9.*g1_2*Cqd1_tr011[k] - 1./18.*g3_2*Cqd8_tr011[k] - 2./9.*g1_2*Cud1_tr011[k] - 1./36.*g3_2*Cud8_tr011[k])
+    outer1(b, a);
+    zero(s);
+    SETM(a, 1./3.*g3_2*Cdd_tr121_T[k] + 1./6.*g3_2*Cqd8_tr011_T[k] + 1./12.*g3_2*Cud8_tr011_T[k])
+    outer1r(s, a);
+    permute<0, 3, 1, 2>(b, s);
+    SETT(s, 3./2.*g3_2*Cdd[k])
+    SETM(m, -1./4.*d[k])
+    slotT<0>(s, Cqd8_rD, m);
+    permute<0, 3, 2, 1>(b, s);
+    store(f, iCdd, b);
+}
+void beta_Ceu(double *f)
+{
+    const double g1_2 = c.g1_2;
+    Mat a; Mat m;
+    Ten b;
+    Ten s;
+    SETT(b, -4.*g1_2*Ceu[k])
+    slotT<0>(b, Ceu, eE);
+    slotT<2>(b, Ceu, uU);
+    { Ten x;
+      SETT(x, Clequ1_sux[k] - 12.*Clequ3_sux[k])
+      SETM(m, -E[k])
+      slot<1>(x, Clu, m);
+      slotT<0>(b, x, e); }
+    SETM(a, CHu[k])
+    outer(b, eE, a);
+    SETM(a, -1./3.*g1_2*CHu[k] + 2./3.*g1_2*Ceu_tr011[k] + 2./3.*g1_2*Clu_tr011[k] - 2./3.*g1_2*Cqu1_tr011[k] + 2./3.*g1_2*Cud1_tr231[k] - 8./9.*g1_2*Cuu_tr121[k] - 8./3.*g1_2*Cuu_tr231[k])
+    outer1r(b, a);
+    SETM(a, -CHe[k])
+    outer(b, a, uU);
+    SETM(a, 2./9.*g1_2*CHe[k] - 4./9.*g1_2*Ced_tr231[k] - 16./9.*g1_2*Cee_tr231[k] + 8./9.*g1_2*Ceu_tr231[k] - 4./9.*g1_2*Cle_tr011[k] + 4./9.*g1_2*Cqe_tr011[k])
+    outer1(b, a);
+    SETM(m, -U[k])
+    setslot<1>(s, Cqe_pux, m);
+    permute<2, 3, 0, 1>(b, s);
+    store(f, iCeu, b);
+}
+void beta_Ced(double *f)
+{
+    const double g1_2 = c.g1_2;
+    Mat a; Mat m;
+    Ten b;
+    Ten s;
+    SETT(b, 2.*g1_2*Ced[k])
+    slotT<0>(b, Ced, eE);
+    slotT<2>(b, Ced, dD);
+    { Ten x;
+      SETT(x, -Cld_rE[k] + Cledq_tD[k])
+      slotT<0>(b, x, e); }
+    SETM(a, CHd[k])
+    outer(b, eE, a);
+    SETM(a, -1./3.*g1_2*CHd[k] + 4./9.*g1_2*Cdd_tr121[k] + 4./3.*g1_2*Cdd_tr231[k] + 2./3.*g1_2*Ced_tr011[k] + 2./3.*g1_2*Cld_tr011[k] - 2./3.*g1_2*Cqd1_tr011[k] - 4./3.*g1_2*Cud1_tr011[k])
+    outer1r(b, a);
+    SETM(a, CHe[k])
+    outer(b, a, dD);
+    SETM(a, -1./9.*g1_2*CHe[k] + 2./9.*g1_2*Ced_tr231[k] + 8./9.*g1_2*Cee_tr231[k] - 4./9.*g1_2*Ceu_tr231[k] + 2./9.*g1_2*Cle_tr011[k] - 2./9.*g1_2*Cqe_tr011[k])
+    outer1(b, a);
+    SETM(m, -D[k])
+    setslot<1>(s, Cqe_pdx, m);
+    permute<2, 3, 0, 1>(b, s);
+    store(f, iCed, b);
+}
+void beta_Cud1(double *f)
+{
+    const double g1_2 = c.g1_2, g3_2 = c.g3_2;
+    Mat a; Mat m;
+    Ten b;
+    Ten s;
+    SETT(b, -4./3.*g1_2*Cud1[k] + 4./3.*g3_2*Cud8[k])
+    slotT<0>(b, Cud1, uU);
+    slotT<2>(b, Cud1, dD);
+    { Ten x;
+      SETM(m, -U[k])
+      setslot<1>(x, Cqd1, m);
+      SETM(m, -d[k])
+      slotT<2>(x, Cquqd1, m);
+      slotT<0>(b, x, u); }
+    SETM(a, -CHd[k])
+    outer(b, uU, a);
+    SETM(a, 2./9.*g1_2*CHd[k] - 8./27.*g1_2*Cdd_tr121[k] - 8./9.*g1_2*Cdd_tr231[k] - 4./9.*g1_2*Ced_tr011[k] - 4./9.*g1_2*Cld_tr011[k] + 4./9.*g1_2*Cqd1_tr011[k] + 8./9.*g1_2*Cud1_tr011[k])
+    outer1r(b, a);
+    SETM(a, CHu[k])
+    outer(b, a, dD);
+    SETM(a, -1./9.*g1_2*CHu[k] + 2./9.*g1_2*Ceu_tr011[k] + 2./9.*g1_2*Clu_tr011[k] - 2./9.*g1_2*Cqu1_tr011[k] + 2./9.*g1_2*Cud1_tr231[k] - 8./27.*g1_2*Cuu_tr121[k] - 8./9.*g1_2*Cuu_tr231[k])
+    outer1(b, a);
+    zero(s);
+    SETM(a, 2./3.*CHud[k])
+    outer(s, a, dU_T);
+    permute<0, 3, 1, 2>(b, s);
+    SETT(s, 1./3.*Cquqd1_pdx_sux[k] + 4./9.*Cquqd8_pdx_sux[k])
+    permute<2, 1, 0, 3>(b, s);
+    { Ten x;
+      SETM(m, -D[k])
+      setslot<1>(x, Cqu1, m);
+      setslotT<0>(s, x, d); }
+    permute<2, 3, 0, 1>(b, s);
+    store(f, iCud1, b);
+}
+void beta_Cud8(double *f)
+{
+    const double g1_2 = c.g1_2, g3_2 = c.g3_2;
+    Mat a; Mat m;
+    Ten b;
+    Ten s;
+    SETT(b, 6.*g3_2*Cud1[k] + (-4./3.*g1_2 - 2.*g3_2)*Cud8[k])
+    slotT<0>(b, Cud8, uU);
+    slotT<2>(b, Cud8, dD);
+    { Ten x;
+      SETT(x, -Cquqd8_sdx[k])
+      SETM(m, -U[k])
+      slot<1>(x, Cqd8, m);
+      slotT<0>(b, x, u); }
+    SETM(a, 4./3.*g3_2*Cdd_tr121[k] + 2./3.*g3_2*Cqd8_tr011[k] + 1./3.*g3_2*Cud8_tr011[k])
+    outer1r(b, a);
+    SETM(a, 2./3.*g3_2*Cqu8_tr011[k] + 1./3.*g3_2*Cud8_tr231[k] + 4./3.*g3_2*Cuu_tr121[k])
+    outer1(b, a);
+    zero(s);
+    SETM(a, 4.*CHud[k])
+    outer(s, a, dU_T);
+    permute<0, 3, 1, 2>(b, s);
+    SETT(s, 2.*Cquqd1_pdx_sux[k] - 1./3.*Cquqd8_pdx_sux[k])
+    permute<2, 1, 0, 3>(b, s);
+    SETM(m, -D[k])
+    setslot<1>(s, Cqu8_pdx, m);
+    permute<2, 3, 0, 1>(b, s);
+    store(f, iCud8, b);
+}
+void beta_Cle(double *f)
+{
+    const double g1_2 = c.g1_2;
+    Mat a; Mat m;
+    Ten b;
+    Ten s;
+    SETT(b, -3.*g1_2*Cle[k])
+    SETM(m, 1./2.*Ee[k])
+    slotT<0>(b, Cle, m);
+    slotT<2>(b, Cle, eE);
+    SETM(m, -2.*E[k])
+    slot<3>(b, Cll_sex, m);
+    { Ten x;
+      SETM(m, -2.*E[k])
+      setslotT<0>(x, Cee, m);
+      slot<1>(b, x, e); }
+    SETM(a, -1./2.*CHe[k])
+    outer(b, Ee, a);
+    SETM(a, -1./6.*g1_2*CHe[k] + 1./3.*g1_2*Ced_tr231[k] + 4./3.*g1_2*Cee_tr231[k] - 2./3.*g1_2*Ceu_tr231[k] + 1./3.*g1_2*Cle_tr011[k] - 1./3.*g1_2*Cqe_tr011[k])
+    outer1r(b, a);
+    SETM(a, CHl1[k])
+    outer(b, a, eE);
+    SETM(a, -1./3.*g1_2*CHl1[k] + 2./3.*g1_2*Cld_tr231[k] + 2./3.*g1_2*Cle_tr231[k] + 2./3.*g1_2*Cll_tr121[k] + 4./3.*g1_2*Cll_tr231[k] - 2./3.*g1_2*Clq1_tr231[k] - 4./3.*g1_2*Clu_tr231[k])
+    outer1(b, a);
+    zero(s);
+    SETM(a, 2.*Cle_tr03ex[k])
+    outer(s, E, a);
+    SETM(a, -3.*Cledq_tr23Dx[k] + 3.*Clequ1_tr23ux[k])
+    outer(s, a, e_T);
+    permute<0, 3, 1, 2>(b, s);
+    SETM(m, -E[k])
+    setslot<1>(s, Cll_sex, m);
+    permute<0, 3, 2, 1>(b, s);
+    setslotT<0>(s, Cle_sEx, e);
+    permute<2, 1, 0, 3>(b, s);
+    store(f, iCle, b);
+}
+void beta_Clu(double *f)
+{
+    const double g1_2 = c.g1_2;
+    Mat a; Mat m;
+    Ten b;
+    SETT(b, 2.*g1_2*Clu[k])
+    SETM(m, 1./2.*Ee[k])
+    slotT<0>(b, Clu, m);
+    slotT<2>(b, Clu, uU);
+    { Ten x;
+      SETT(x, -1./2.*Clequ1_sux[k] - 6.*Clequ3_sux[k])
+      SETM(m, -1./2.*E[k])
+      slotT<0>(x, Ceu, m);
+      slot<1>(b, x, e); }
+    { Ten x;
+      SETM(m, -u[k])
+      setslotT<2>(x, Clq1, m);
+      slot<3>(b, x, U); }
+    SETM(a, -1./2.*CHu[k])
+    outer(b, Ee, a);
+    SETM(a, -1./6.*g1_2*CHu[k] + 1./3.*g1_2*Ceu_tr011[k] + 1./3.*g1_2*Clu_tr011[k] - 1./3.*g1_2*Cqu1_tr011[k] + 1./3.*g1_2*Cud1_tr231[k] - 4./9.*g1_2*Cuu_tr121[k] - 4./3.*g1_2*Cuu_tr231[k])
+    outer1r(b, a);
+    SETM(a, -CHl1[k])
+    outer(b, a, uU);
+    SETM(a, 2./9.*g1_2*CHl1[k] - 4./9.*g1_2*Cld_tr231[k] - 4./9.*g1_2*Cle_tr231[k] - 4./9.*g1_2*Cll_tr121[k] - 8./9.*g1_2*Cll_tr231[k] + 4./9.*g1_2*Clq1_tr231[k] + 8./9.*g1_2*Clu_tr231[k])
+    outer1(b, a);
+    store(f, iClu, b);
+}
+void beta_Cld(double *f)
+{
+    const double g1_2 = c.g1_2;
+    Mat a; Mat m;
+    Ten b;
+    SETT(b, -g1_2*Cld[k])
+    SETM(m, 1./2.*Ee[k])
+    slotT<0>(b, Cld, m);
+    slotT<2>(b, Cld, dD);
+    SETM(m, -d[k])
+    slotT<2>(b, Clq1_tD, m);
+    { Ten x;
+      SETT(x, -1./2.*Ced_pEx[k] - 1./2.*Cledq_tD[k])
+      slot<1>(b, x, e); }
+    SETM(a, -1./2.*CHd[k])
+    outer(b, Ee, a);
+    SETM(a, -1./6.*g1_2*CHd[k] + 2./9.*g1_2*Cdd_tr121[k] + 2./3.*g1_2*Cdd_tr231[k] + 1./3.*g1_2*Ced_tr011[k] + 1./3.*g1_2*Cld_tr011[k] - 1./3.*g1_2*Cqd1_tr011[k] - 2./3.*g1_2*Cud1_tr011[k])
+    outer1r(b, a);
+    SETM(a, CHl1[k])
+    outer(b, a, dD);
+    SETM(a, -1./9.*g1_2*CHl1[k] + 2./9.*g1_2*Cld_tr231[k] + 2./9.*g1_2*Cle_tr231[k] + 2./9.*g1_2*Cll_tr121[k] + 4./9.*g1_2*Cll_tr231[k] - 2./9.*g1_2*Clq1_tr231[k] - 4./9.*g1_2*Clu_tr231[k])
+    outer1(b, a);
+    store(f, iCld, b);
+}
+void beta_Cqe(double *f)
+{
+    const double g1_2 = c.g1_2;
+    Mat a; Mat m;
+    Ten b;
+    Ten s;
+    SETT(b, g1_2*Cqe[k])
+    SETM(m, 1./2.*Dd[k] + 1./2.*Uu[k])
+    slotT<0>(b, Cqe, m);
+    slotT<2>(b, Cqe, eE);
+    SETM(a, 1./2.*CHe[k])
+    outer(b, Uu, a);
+    SETM(a, -1./2.*CHe[k])
+    outer(b, Dd, a);
+    SETM(a, 1./18.*g1_2*CHe[k] - 1./9.*g1_2*Ced_tr231[k] - 4./9.*g1_2*Cee_tr231[k] + 2./9.*g1_2*Ceu_tr231[k] - 1./9.*g1_2*Cle_tr011[k] + 1./9.*g1_2*Cqe_tr011[k])
+    outer1r(b, a);
+    SETM(a, CHq1[k])
+    outer(b, a, eE);
+    SETM(a, -1./3.*g1_2*CHq1[k] + 2./3.*g1_2*Clq1_tr011[k] + 2./3.*g1_2*Cqd1_tr231[k] + 2./3.*g1_2*Cqe_tr231[k] - 2./9.*g1_2*Cqq1_tr121[k] - 4./3.*g1_2*Cqq1_tr231[k] - 2./3.*g1_2*Cqq3_tr121[k] - 4./3.*g1_2*Cqu1_tr231[k])
+    outer1(b, a);
+    SETM(m, -1./2.*D[k])
+    setslotT<2>(s, Ced_td, m);
+    { Ten x;
+      SETM(m, -1./2.*u[k])
+      setslot<3>(x, Ceu, m);
+      slotT<2>(s, x, U); }
+    { Ten x;
+      SETT(x, -1./2.*Cledq_sDx[k] - 1./2.*Clequ1_tu[k] - 6.*Clequ3_tu[k] - Clq1_rE[k])
+      slotT<0>(s, x, e); }
+    permute<2, 3, 0, 1>(b, s);
+    store(f, iCqe, b);
+}
+void beta_Cqu1(double *f)
+{
+    const double g1_2 = c.g1_2, g3_2 = c.g3_2;
+    Mat a; Mat m;
+    Ten b;
+    Ten s;
+    SETT(b, -2./3.*g1_2*Cqu1[k] - 4./3.*g3_2*Cqu8[k])
+    SETM(m, -2.*u[k])
+    slotT<2>(b, Cqq1_tU, m);
+    SETM(m, 1./2.*Dd[k] + 1./2.*Uu[k])
+    slotT<0>(b, Cqu1, m);
+    slotT<2>(b, Cqu1, uU);
+    SETM(m, -u[k])
+    slot<1>(b, Cuu_pUx, m);
+    SETM(a, 1./2.*CHu[k])
+    outer(b, Uu, a);
+    SETM(a, -1./2.*CHu[k])
+    outer(b, Dd, a);
+    SETM(a, 1./18.*g1_2*CHu[k] - 1./9.*g1_2*Ceu_tr011[k] - 1./9.*g1_2*Clu_tr011[k] + 1./9.*g1_2*Cqu1_tr011[k] - 1./9.*g1_2*Cud1_tr231[k] + 4./27.*g1_2*Cuu_tr121[k] + 4./9.*g1_2*Cuu_tr231[k])
+    outer1r(b, a);
+    SETM(a, -CHq1[k])
+    outer(b, a, uU);
+    SETM(a, 2./9.*g1_2*CHq1[k] - 4./9.*g1_2*Clq1_tr011[k] - 4./9.*g1_2*Cqd1_tr231[k] - 4./9.*g1_2*Cqe_tr231[k] + 4./27.*g1_2*Cqq1_tr121[k] + 8./9.*g1_2*Cqq1_tr231[k] + 4./9.*g1_2*Cqq3_tr121[k] + 8./9.*g1_2*Cqu1_tr231[k])
+    outer1(b, a);
+    zero(s);
+    SETM(a, 2./3.*Cqu1_tr03ux[k] + 8./9.*Cqu8_tr03ux[k])
+    outer(s, U, a);
+    SETM(a, 1./3.*Clequ1_tr01ex[k] - 1./6.*Cquqd1_tr03dx_T[k] - Cquqd1_tr23dx[k] - 2./9.*Cquqd8_tr03dx_T[k])
+    outer(s, a, u_T);
+    permute<0, 3, 1, 2>(b, s);
+    SETT(s, -1./3.*Cuu_pUx_tu[k])
+    { Ten x;
+      SETT(x, -1./3.*Cqq1_rU[k] - Cqq3_rU[k] + 1./3.*Cquqd1_td[k] + 4./9.*Cquqd8_td[k])
+      slotT<2>(s, x, u); }
+    permute<0, 3, 2, 1>(b, s);
+    { Ten x;
+      SETT(x, 1./3.*Cqu1_sUx[k] + 4./9.*Cqu8_sUx[k])
+      setslotT<0>(s, x, u); }
+    permute<2, 1, 0, 3>(b, s);
+    SETM(m, 1./2.*u[k])
+    setslotT<0>(s, Cquqd1_td, m);
+    { Ten x;
+      SETM(m, -1./2.*D[k])
+      setslotT<2>(x, Cud1, m);
+      slot<3>(s, x, d); }
+    permute<2, 3, 0, 1>(b, s);
+    store(f, iCqu1, b);
+}
+void beta_Cqu8(double *f)
+{
+    const double g1_2 = c.g1_2, g3_2 = c.g3_2;
+    Mat a; Mat m;
+    Ten b;
+    Ten s;
+    SETT(b, -6.*g3_2*Cqu1[k] + (-2./3.*g1_2 - 7.*g3_2)*Cqu8[k])
+    SETM(m, 1./2.*Dd[k] + 1./2.*Uu[k])
+    slotT<0>(b, Cqu8, m);
+    slotT<2>(b, Cqu8, uU);
+    SETM(a, 2./3.*g3_2*Cqu8_tr011[k] + 1./3.*g3_2*Cud8_tr231[k] + 4./3.*g3_2*Cuu_tr121[k])
+    outer1r(b, a);
+    SETM(a, 1./3.*g3_2*Cqd8_tr231[k] + 4./3.*g3_2*Cqq1_tr121[k] + 4.*g3_2*Cqq3_tr121[k] + 1./3.*g3_2*Cqu8_tr231[k])
+    outer1(b, a);
+    zero(s);
+    SETM(a, 4.*Cqu1_tr03ux[k] + 16./3.*Cqu8_tr03ux[k])
+    outer(s, U, a);
+    SETM(a, 2.*Clequ1_tr01ex[k] - Cquqd1_tr03dx_T[k] - 6.*Cquqd1_tr23dx[k] - 4./3.*Cquqd8_tr03dx_T[k])
+    outer(s, a, u_T);
+    permute<0, 3, 1, 2>(b, s);
+    SETT(s, -2.*Cuu_pUx_tu[k])
+    { Ten x;
+      SETT(x, -2.*Cqq1_rU[k] - 6.*Cqq3_rU[k] + 2.*Cquqd1_td[k] - 1./3.*Cquqd8_td[k])
+      slotT<2>(s, x, u); }
+    permute<0, 3, 2, 1>(b, s);
+    { Ten x;
+      SETT(x, 2.*Cqu1_sUx[k] - 1./3.*Cqu8_sUx[k])
+      setslotT<0>(s, x, u); }
+    permute<2, 1, 0, 3>(b, s);
+    SETM(m, 1./2.*u[k])
+    setslotT<0>(s, Cquqd8_td, m);
+    { Ten x;
+      SETM(m, -1./2.*d[k])
+      setslot<3>(x, Cud8, m);
+      slotT<2>(s, x, D); }
+    permute<2, 3, 0, 1>(b, s);
+    store(f, iCqu8, b);
+}
+void beta_Cqd1(double *f)
+{
+    const double g1_2 = c.g1_2, g3_2 = c.g3_2;
+    Mat a; Mat m;
+    Ten b;
+    Ten s;
+    SETT(b, 1./3.*g1_2*Cqd1[k] - 4./3.*g3_2*Cqd8[k])
+    SETM(m, 1./2.*Dd[k] + 1./2.*Uu[k])
+    slotT<0>(b, Cqd1, m);
+    slotT<2>(b, Cqd1, dD);
+    SETM(m, -1./2.*u[k])
+    slot<1>(b, Cud1_pUx, m);
+    { Ten x;
+      SETM(m, -D[k])
+      setslotT<0>(x, Cdd, m);
+      slot<1>(b, x, d); }
+    { Ten x;
+      SETT(x, 1./2.*Cquqd1_ru[k])
+      SETM(m, -2.*D[k])
+      slot<3>(x, Cqq1, m);
+      slotT<2>(b, x, d); }
+    SETM(a, 1./2.*CHd[k])
+    outer(b, Uu, a);
+    SETM(a, -1./2.*CHd[k])
+    outer(b, Dd, a);
+    SETM(a, 1./18.*g1_2*CHd[k] - 2./27.*g1_2*Cdd_tr121[k] - 2./9.*g1_2*Cdd_tr231[k] - 1./9.*g1_2*Ced_tr011[k] - 1./9.*g1_2*Cld_tr011[k] + 1./9.*g1_2*Cqd1_tr011[k] + 2./9.*g1_2*Cud1_tr011[k])
+    outer1r(b, a);
+    SETM(a, CHq1[k])
+    outer(b, a, dD);
+    SETM(a, -1./9.*g1_2*CHq1[k] + 2./9.*g1_2*Clq1_tr011[k] + 2./9.*g1_2*Cqd1_tr231[k] + 2./9.*g1_2*Cqe_tr231[k] - 2./27.*g1_2*Cqq1_tr121[k] - 4./9.*g1_2*Cqq1_tr231[k] - 2./9.*g1_2*Cqq3_tr121[k] - 4./9.*g1_2*Cqu1_tr231[k])
+    outer1(b, a);
+    zero(s);
+    SETM(a, -1./3.*Cledq_tr01ex_T[k] + 2./3.*Cqd1_tr03dx[k] + 8./9.*Cqd8_tr03dx[k])
+    outer(s, D, a);
+    SETM(a, -Cquqd1_tr01ux[k] - 1./6.*Cquqd1_tr12u[k] - 2./9.*Cquqd8_tr12u[k])
+    outer(s, a, d_T);
+    permute<0, 3, 1, 2>(b, s);
+    SETT(s, -1./3.*Cdd_pDx_td[k] - 1./3.*Cqq1_rD_sdx[k] - Cqq3_rD_sdx[k])
+    permute<0, 3, 2, 1>(b, s);
+    { Ten x;
+      SETT(x, 1./3.*Cqd1_sDx[k] + 4./9.*Cqd8_sDx[k] + 1./3.*Cquqd1_ru[k] + 4./9.*Cquqd8_ru[k])
+      setslotT<0>(s, x, d); }
+    permute<2, 1, 0, 3>(b, s);
+    store(f, iCqd1, b);
+}
+void beta_Cqd8(double *f)
+{
+    const double g1_2 = c.g1_2, g3_2 = c.g3_2;
+    Mat a; Mat m;
+    Ten b;
+    Ten s;
+    SETT(b, -6.*g3_2*Cqd1[k] + (1./3.*g1_2 - 7.*g3_2)*Cqd8[k])
+    SETM(m, 1./2.*Dd[k] + 1./2.*Uu[k])
+    slotT<0>(b, Cqd8, m);
+    slotT<2>(b, Cqd8, dD);
+    { Ten x;
+      SETT(x, 1./2.*Cquqd8_sdx[k])
+      SETM(m, -1./2.*U[k])
+      slotT<0>(x, Cud8, m);
+      slot<1>(b, x, u); }
+    SETM(a, 4./3.*g3_2*Cdd_tr121[k] + 2./3.*g3_2*Cqd8_tr011[k] + 1./3.*g3_2*Cud8_tr011[k])
+    outer1r(b, a);
+    SETM(a, 1./3.*g3_2*Cqd8_tr231[k] + 4./3.*g3_2*Cqq1_tr121[k] + 4.*g3_2*Cqq3_tr121[k] + 1./3.*g3_2*Cqu8_tr231[k])
+    outer1(b, a);
+    zero(s);
+    SETM(a, -2.*Cledq_tr01ex_T[k] + 4.*Cqd1_tr03dx[k] + 16./3.*Cqd8_tr03dx[k])
+    outer(s, D, a);
+    SETM(a, -6.*Cquqd1_tr01ux[k] - Cquqd1_tr12u[k] - 4./3.*Cquqd8_tr12u[k])
+    outer(s, a, d_T);
+    permute<0, 3, 1, 2>(b, s);
+    SETT(s, -2.*Cdd_pDx_td[k] - 2.*Cqq1_rD_sdx[k] - 6.*Cqq3_rD_sdx[k])
+    permute<0, 3, 2, 1>(b, s);
+    { Ten x;
+      SETT(x, 2.*Cqd1_sDx[k] - 1./3.*Cqd8_sDx[k] + 2.*Cquqd1_ru[k] - 1./3.*Cquqd8_ru[k])
+      setslotT<0>(s, x, d); }
+    permute<2, 1, 0, 3>(b, s);
+    store(f, iCqd8, b);
+}
+void beta_Cledq(double *f)
+{
+    const double g1_2 = c.g1_2, g3_2 = c.g3_2;
+    Mat a; Mat m;
+    Ten b;
+    Ten s;
+    SETT(b, (-8./3.*g1_2 - 8.*g3_2)*Cledq[k])
+    SETM(m, 1./2.*Ee[k])
+    slotT<0>(b, Cledq, m);
+    slot<1>(b, Cledq, eE);
+    slotT<2>(b, Cledq, dD);
+    SETM(m, 1./2.*Dd[k] + 1./2.*Uu[k])
+    slot<3>(b, Cledq, m);
+    { Ten x;
+      SETT(x, 2.*Ced_pEx[k] - 2.*Cld_rE[k])
+      slot<3>(b, x, d); }
+    { Ten x;
+      SETT(x, 2.*Clequ1_tu[k] + 2.*Clq1_rE[k] + 6.*Clq3_rE[k])
+      slotT<2>(b, x, d); }
+    SETM(a, 2.*Cledq_tr01ex[k] - 4.*Cqd1_tr03dx_T[k] - 16./3.*Cqd8_tr03dx_T[k] + 6.*Cquqd1_c_tr01U_T[k] + Cquqd1_c_tr12Ux_T[k] + 4./3.*Cquqd8_c_tr12Ux_T[k])
+    outer(b, E, a);
+    SETM(a, -4.*Cle_tr12E[k] + 6.*Cledq_tr23Dx[k] - 6.*Clequ1_tr23ux[k])
+    outer(b, a, d);
+    SETM(m, -2.*E[k])
+    setslotT<2>(s, Cqe_pdx, m);
+    permute<2, 3, 0, 1>(b, s);
+    store(f, iCledq, b);
+}
+void beta_Cquqd1(double *f)
+{
+    const double g1 = c.g1, g1_2 = c.g1_2, g2 = c.g2, g2_2 = c.g2_2, g3 = c.g3, g3_2 = c.g3_2;
+    Mat a; Mat m;
+    Ten b;
+    Ten s;
+    SETT(b, (-11./18.*g1_2 - 3./2.*g2_2 - 16.*g3_2)*Cquqd1[k] + 16./9.*g3_2*Cquqd8[k] - 4.*Cud1_pUx_sDx[k])
+    SETM(m, 1./2.*Dd[k] + 1./2.*Uu[k])
+    slotT<0>(b, Cquqd1, m);
+    slot<1>(b, Cquqd1, uU);
+    SETM(m, 1./2.*Dd[k] + 1./2.*Uu[k])
+    slotT<2>(b, Cquqd1, m);
+    slot<3>(b, Cquqd1, dD);
+    { Ten x;
+      SETT(x, -8.*Cqq1_rU[k] + 24.*Cqq3_rU[k])
+      slot<3>(b, x, D); }
+    SETM(a, 10./3.*g1*CdB[k] - 6.*g2*CdW[k] + 2.*Cledq_c_tr01E_T[k] - 4.*Cqd1_tr12D[k] - 16./3.*Cqd8_tr12D[k] + 6.*Cquqd1_tr01ux[k] + Cquqd1_tr12u[k] + 4./3.*Cquqd8_tr12u[k])
+    outer(b, U, a);
+    SETM(a, -2./3.*g1*CuB[k] - 6.*g2*CuW[k] - 2.*Clequ1_tr01ex[k] - 4.*Cqu1_tr12U[k] - 16./3.*Cqu8_tr12U[k] + Cquqd1_tr03dx_T[k] + 6.*Cquqd1_tr23dx[k] + 4./3.*Cquqd8_tr03dx_T[k])
+    outer(b, a, D);
+    zero(s);
+    SETM(a, 4./9.*g1*CuB_T[k] - 64./9.*g3*CuG_T[k] + 4.*g2*CuW_T[k])
+    outer(s, D, a);
+    SETM(a, -20./9.*g1*CdB[k] - 64./9.*g3*CdG[k] + 4.*g2*CdW[k])
+    outer(s, a, U_T);
+    permute<0, 3, 1, 2>(b, s);
+    { Ten x;
+      SETT(x, 8./3.*Cqq1_tU[k] - 8.*Cqq3_tU[k] + 4./3.*Cqu1_sUx[k] + 16./9.*Cqu8_sUx[k])
+      setslot<1>(s, x, D); }
+    permute<0, 3, 2, 1>(b, s);
+    SETT(s, (5./27.*g1_2 + g2_2 - 64./9.*g3_2)*Cquqd1[k] + (20./81.*g1_2 + 4./3.*g2_2 - 112./27.*g3_2)*Cquqd8[k] + 4./3.*Cud1_pUx_sDx[k] + 16./9.*Cud8_pUx_sDx[k])
+    { Ten x;
+      SETT(x, 4./3.*Cqd1_sDx[k] + 16./9.*Cqd8_sDx[k])
+      slot<1>(s, x, U); }
+    permute<2, 1, 0, 3>(b, s);
+    store(f, iCquqd1, b);
+}
+void beta_Cquqd8(double *f)
+{
+    const double g1 = c.g1, g1_2 = c.g1_2, g2 = c.g2, g2_2 = c.g2_2, g3 = c.g3, g3_2 = c.g3_2;
+    Mat a; Mat m;
+    Ten b;
+    Ten s;
+    SETT(b, 8.*g3_2*Cquqd1[k] + (-11./18.*g1_2 - 3./2.*g2_2 + 16./3.*g3_2)*Cquqd8[k] - 4.*Cud8_pUx_sDx[k])
+    SETM(m, 1./2.*Dd[k] + 1./2.*Uu[k])
+    slotT<0>(b, Cquqd8, m);
+    slot<1>(b, Cquqd8, uU);
+    SETM(m, 1./2.*Dd[k] + 1./2.*Uu[k])
+    slotT<2>(b, Cquqd8, m);
+    slot<3>(b, Cquqd8, dD);
+    SETM(a, 8.*g3*CdG[k])
+    outer(b, U, a);
+    SETM(a, 8.*g3*CuG[k])
+    outer(b, a, D);
+    zero(s);
+    SETM(a, 8./3.*g1*CuB_T[k] + 16./3.*g3*CuG_T[k] + 24.*g2*CuW_T[k])
+    outer(s, D, a);
+    SETM(a, -40./3.*g1*CdB[k] + 16./3.*g3*CdG[k] + 24.*g2*CdW[k])
+    outer(s, a, U_T);
+    permute<0, 3, 1, 2>(b, s);
+    { Ten x;
+      SETT(x, 16.*Cqq1_tU[k] - 48.*Cqq3_tU[k] + 8.*Cqu1_sUx[k] - 4./3.*Cqu8_sUx[k])
+      setslot<1>(s, x, D); }
+    permute<0, 3, 2, 1>(b, s);
+    SETT(s, (10./9.*g1_2 + 6.*g2_2 + 16./3.*g3_2)*Cquqd1[k] + (-5./27.*g1_2 - g2_2 - 44./9.*g3_2)*Cquqd8[k] + 8.*Cud1_pUx_sDx[k] - 4./3.*Cud8_pUx_sDx[k])
+    { Ten x;
+      SETT(x, 8.*Cqd1_sDx[k] - 4./3.*Cqd8_sDx[k])
+      slot<1>(s, x, U); }
+    permute<2, 1, 0, 3>(b, s);
+    store(f, iCquqd8, b);
+}
+void beta_Clequ1(double *f)
+{
+    const double g1_2 = c.g1_2, g2_2 = c.g2_2, g3_2 = c.g3_2;
+    Mat a; Mat m;
+    Ten b;
+    Ten s;
+    SETT(b, 2.*Ceu_pEx_sUx[k] + (-11./3.*g1_2 - 8.*g3_2)*Clequ1[k] + (30.*g1_2 + 18.*g2_2)*Clequ3[k] - 2.*Clu_rE_sUx[k])
+    SETM(m, 1./2.*Ee[k])
+    slotT<0>(b, Clequ1, m);
+    slot<1>(b, Clequ1, eE);
+    SETM(m, 1./2.*Dd[k] + 1./2.*Uu[k])
+    slotT<2>(b, Clequ1, m);
+    slot<3>(b, Clequ1, uU);
+    { Ten x;
+      SETT(x, 2.*Cledq_sDx[k] + 2.*Clq1_rE[k] - 6.*Clq3_rE[k])
+      slot<3>(b, x, U); }
+    SETM(a, 2.*Clequ1_tr01ex[k] + 4.*Cqu1_tr12U[k] + 16./3.*Cqu8_tr12U[k] - Cquqd1_tr03dx_T[k] - 6.*Cquqd1_tr23dx[k] - 4./3.*Cquqd8_tr03dx_T[k])
+    outer(b, E, a);
+    SETM(a, 4.*Cle_tr12E[k] - 6.*Cledq_tr23Dx[k] + 6.*Clequ1_tr23ux[k])
+    outer(b, a, U);
+    SETT(s, -2.*Cqe_rU_sEx[k])
+    permute<2, 3, 0, 1>(b, s);
+    store(f, iClequ1, b);
+}
+void beta_Clequ3(double *f)
+{
+    const double g1 = c.g1, g1_2 = c.g1_2, g2 = c.g2, g2_2 = c.g2_2, g3_2 = c.g3_2;
+    Mat a; Mat m;
+    Ten b;
+    Ten s;
+    SETT(b, -1./2.*Ceu_pEx_sUx[k] + (5./8.*g1_2 + 3./8.*g2_2)*Clequ1[k] + (2./9.*g1_2 - 3.*g2_2 + 8./3.*g3_2)*Clequ3[k] - 1./2.*Clu_rE_sUx[k])
+    SETM(m, 1./2.*Ee[k])
+    slotT<0>(b, Clequ3, m);
+    slot<1>(b, Clequ3, eE);
+    SETM(m, 1./2.*Dd[k] + 1./2.*Uu[k])
+    slotT<2>(b, Clequ3, m);
+    slot<3>(b, Clequ3, uU);
+    { Ten x;
+      SETT(x, -1./2.*Clq1_rE[k] + 3./2.*Clq3_rE[k])
+      slot<3>(b, x, U); }
+    SETM(a, -3./2.*g1*CuB[k] - 3./2.*g2*CuW[k])
+    outer(b, E, a);
+    SETM(a, 5./6.*g1*CeB[k] - 3./2.*g2*CeW[k])
+    outer(b, a, U);
+    SETT(s, -1./2.*Cqe_rU_sEx[k])
+    permute<2, 3, 0, 1>(b, s);
+    store(f, iClequ3, b);
+}
+void betaSM(double *f)
+{
+    beta_g2(f);
+    beta_g1(f);
+    beta_g3(f);
+    beta_lambda(f);
+    beta_mh2(f);
+    beta_Yu(f);
+    beta_Yd(f);
+    beta_Ye(f);
+}
+void betaSM_dim6(double *f)
+{
+    beta_g2_dim6(f);
+    beta_g1_dim6(f);
+    beta_g3_dim6(f);
+    beta_lambda_dim6(f);
+    beta_mh2_dim6(f);
+    beta_Yu_dim6(f);
+    beta_Yd_dim6(f);
+    beta_Ye_dim6(f);
+}
+void betaC(double *f)
+{
+    beta_CG(f);
+    beta_CGtilde(f);
+    beta_CW(f);
+    beta_CWtilde(f);
+    beta_CH(f);
+    beta_CHbox(f);
+    beta_CHD(f);
+    beta_CHG(f);
+    beta_CHB(f);
+    beta_CHW(f);
+    beta_CHWB(f);
+    beta_CHGtilde(f);
+    beta_CHBtilde(f);
+    beta_CHWtilde(f);
+    beta_CHWtildeB(f);
+    beta_CuH(f);
+    beta_CdH(f);
+    beta_CeH(f);
+    beta_CeW(f);
+    beta_CeB(f);
+    beta_CuG(f);
+    beta_CuW(f);
+    beta_CuB(f);
+    beta_CdG(f);
+    beta_CdW(f);
+    beta_CdB(f);
+    beta_CHl1(f);
+    beta_CHl3(f);
+    beta_CHe(f);
+    beta_CHq1(f);
+    beta_CHq3(f);
+    beta_CHu(f);
+    beta_CHd(f);
+    beta_CHud(f);
+    beta_Cll(f);
+    beta_Cqq1(f);
+    beta_Cqq3(f);
+    beta_Clq1(f);
+    beta_Clq3(f);
+    beta_Cee(f);
+    beta_Cuu(f);
+    beta_Cdd(f);
+    beta_Ceu(f);
+    beta_Ced(f);
+    beta_Cud1(f);
+    beta_Cud8(f);
+    beta_Cle(f);
+    beta_Clu(f);
+    beta_Cld(f);
+    beta_Cqe(f);
+    beta_Cqu1(f);
+    beta_Cqu8(f);
+    beta_Cqd1(f);
+    beta_Cqd8(f);
+    beta_Cledq(f);
+    beta_Cquqd1(f);
+    beta_Cquqd8(f);
+    beta_Clequ1(f);
+    beta_Clequ3(f);
+}
+};
+
+// ----------------------------------------------------------------
+static Work &work() { static thread_local std::vector<Work> w(1); return w[0]; }           // one per thread
+
+} // namespace beta1loop
+
+int RGESolver::func(double logmu, const double y[], double f[], void* params)
+{
     //the parameter SMEFTinSMbeta governs the inclusion of SMEFT effects in the running of SM parameters.
-    //If SMEFTinSMbeta = false, the running of SM parameters is the same as in the SM.
-    //If SMEFTinSMbeta = true, the running of SM parameters includes the SMEFT contributions.
-    bool SMEFTinSMbeta = *(bool *)params;
-    int c = 0;
-    //counter initialized at 0. This index reads inside the array y, where all 
-    //independent parameters are stored. In this part of the function the 
-    //variables are organized in the correct structures.
-
-    double g1 = y[c + 1]; //gauge couplings 
-    double g2 = y[c ];
-    double g3 = y[c + 2];
-
-    c += Ngauge;
-
-    double lambda = y[c]; //Higgs sector
-    double mh2 = y[c + 1];
-    c += Nh;
-
-    double yeR[NG][NG], yeI[NG][NG], //yukawas
-            ydR[NG][NG], ydI[NG][NG],
-            yuR[NG][NG], yuI[NG][NG];
-    double yedagR[NG][NG], yedagI[NG][NG],
-            yddagR[NG][NG], yddagI[NG][NG],
-            yudagR[NG][NG], yudagI[NG][NG];
-
-    for (i = 0; i < NG; i ++) {
-        for (j = 0; j < NG; j ++) {
-            a = 0;
-            yuR[i][j] = y[c];
-            yudagR[j][i] = y[c];
-            yuI[i][j] = y[c + DF];
-            yudagI[j][i] = - y[c + DF];
-            ydR[i][j] = y[c + 2 * DF];
-            yddagR[j][i] = y[c + 2 * DF];
-            ydI[i][j] = y[c + 3 * DF];
-            yddagI[j][i] = - y[c + 3 * DF];
-            yeR[i][j] = y[c + 4 * DF];
-            yedagR[j][i] = y[c + 4 * DF];
-            yeI[i][j] = y[c + 5 * DF];
-            yedagI[j][i] = - y[c + 5 * DF];
-            c ++;
-        }
-    }
-    c += (2. * Nyukawa - 1.) * DF;
-
-
-
-    //SMEFT class 1 
-    double CG = y[c];
-    double CGT = y[c + 1];
-    double CW = y[c + 2];
-    double CWT = y[c + 3];
-    c += N1;
-
-    //SMEFT class 2-3 
-    double CH = y[c];
-    double CHBOX = y[c + 1];
-    double CHD = y[c + 2];
-    c += N23;
-    //SMEFT class 4 
-    double CHG = y[c];
-    double CHB = y[c + 1];
-    double CHW = y[c + 2];
-    double CHWB = y[c + 3];
-
-    double CHGT = y[c + 4];
-    double CHBT = y[c + 5];
-    double CHWT = y[c + 6];
-    double CHWBT = y[c + 7];
-    c += N4;
-    //SMEFT class 5
-    double CeHR[NG * NG], CeHI[NG * NG], CuHR[NG * NG],
-            CuHI[NG * NG], CdHR[NG * NG], CdHI[NG * NG];
-
-    for (i = 0; i < NG; i ++) {
-        for (j = 0; j < NG; j ++) {
-            a = 0;
-            WC1_set(CuHR, i, j, y[c + a * DF]);
-            a ++;
-            WC1_set(CuHI, i, j, y[c + a * DF]);
-            a ++;
-            WC1_set(CdHR, i, j, y[c + a * DF]);
-            a ++;
-            WC1_set(CdHI, i, j, y[c + a * DF]);
-            a ++;
-            WC1_set(CeHR, i, j, y[c + a * DF]);
-            a ++;
-            WC1_set(CeHI, i, j, y[c + a * DF]);
-            a ++;
-            c ++;
-        }
-    }
-    c += (N5 * 2 - 1) * DF;
-
-
-    //SMEFT class 6 
-    double CeWR[NG * NG], CeWI[NG * NG];
-    double CeBR[NG * NG], CeBI[NG * NG];
-    double CuGR[NG * NG], CuGI[NG * NG];
-    double CuWR[NG * NG], CuWI[NG * NG], CuBR[NG * NG], CuBI[NG * NG];
-    double CdGR[NG * NG], CdGI[NG * NG], CdWR[NG * NG], CdWI[NG * NG],
-            CdBR[NG * NG], CdBI[NG * NG];
-    for (i = 0; i < NG; i ++) {
-        for (j = 0; j < NG; j ++) {
-            a = 0;
-            WC1_set(CeWR, i, j, y[c + a * DF]);
-            a ++;
-            WC1_set(CeWI, i, j, y[c + a * DF]);
-            a ++;
-            WC1_set(CeBR, i, j, y[c + a * DF]);
-            a ++;
-            WC1_set(CeBI, i, j, y[c + a * DF]);
-            a ++;
-            WC1_set(CuGR, i, j, y[c + a * DF]);
-            a ++;
-            WC1_set(CuGI, i, j, y[c + a * DF]);
-            a ++;
-            WC1_set(CuWR, i, j, y[c + a * DF]);
-            a ++;
-            WC1_set(CuWI, i, j, y[c + a * DF]);
-            a ++;
-            WC1_set(CuBR, i, j, y[c + a * DF]);
-            a ++;
-            WC1_set(CuBI, i, j, y[c + a * DF]);
-            a ++;
-            WC1_set(CdGR, i, j, y[c + a * DF]);
-            a ++;
-            WC1_set(CdGI, i, j, y[c + a * DF]);
-            a ++;
-            WC1_set(CdWR, i, j, y[c + a * DF]);
-            a ++;
-            WC1_set(CdWI, i, j, y[c + a * DF]);
-            a ++;
-            WC1_set(CdBR, i, j, y[c + a * DF]);
-            a ++;
-            WC1_set(CdBI, i, j, y[c + a * DF]);
-            a ++;
-            c ++;
-        }
-    }
-    c += (N6 * 2 - 1) * DF;
-
-    //SMEFT class 7
-    double CHl1R[NG * NG], CHl3R[NG * NG], CHl1I[NG * NG], CHl3I[NG * NG];
-    double CHeR[NG * NG], CHeI[NG * NG];
-    double CHq1R[NG * NG], CHq1I[NG * NG], CHq3R[NG * NG], CHq3I[NG * NG];
-    double CHuR[NG * NG], CHuI[NG * NG], CHdR[NG * NG], CHdI[NG * NG];
-    double CHudR[NG * NG], CHudI[NG * NG];
-
-    {
-        for (i = 0; i < DWC2R; i ++) {
-            WC2R_set(CHl1R, WC2R_indices[i][0], WC2R_indices[i][1], y[c]);
-            c ++;
-        }
-        for (i = 0; i < DWC2I; i ++) {
-            WC2I_set(CHl1I, WC2I_indices[i][0], WC2I_indices[i][1], y[c]);
-            c ++;
-        }
-        for (i = 0; i < DWC2R; i ++) {
-            WC2R_set(CHl3R, WC2R_indices[i][0], WC2R_indices[i][1], y[c]);
-            c ++;
-        }
-        for (i = 0; i < DWC2I; i ++) {
-            WC2I_set(CHl3I, WC2I_indices[i][0], WC2I_indices[i][1], y[c]);
-            c ++;
-        }
-        for (i = 0; i < DWC2R; i ++) {
-            WC2R_set(CHeR, WC2R_indices[i][0], WC2R_indices[i][1], y[c]);
-            c ++;
-        }
-        for (i = 0; i < DWC2I; i ++) {
-            WC2I_set(CHeI, WC2I_indices[i][0], WC2I_indices[i][1], y[c]);
-            c ++;
-        }
-
-        for (i = 0; i < DWC2R; i ++) {
-            WC2R_set(CHq1R, WC2R_indices[i][0], WC2R_indices[i][1], y[c]);
-            c ++;
-        }
-        for (i = 0; i < DWC2I; i ++) {
-            WC2I_set(CHq1I, WC2I_indices[i][0], WC2I_indices[i][1], y[c]);
-            c ++;
-        }
-        for (i = 0; i < DWC2R; i ++) {
-            WC2R_set(CHq3R, WC2R_indices[i][0], WC2R_indices[i][1], y[c]);
-            c ++;
-        }
-        for (i = 0; i < DWC2I; i ++) {
-            WC2I_set(CHq3I, WC2I_indices[i][0], WC2I_indices[i][1], y[c]);
-            c ++;
-        }
-
-        for (i = 0; i < DWC2R; i ++) {
-            WC2R_set(CHuR, WC2R_indices[i][0], WC2R_indices[i][1], y[c]);
-            c ++;
-        }
-        for (i = 0; i < DWC2I; i ++) {
-            WC2I_set(CHuI, WC2I_indices[i][0], WC2I_indices[i][1], y[c]);
-            c ++;
-        }
-
-        for (i = 0; i < DWC2R; i ++) {
-            WC2R_set(CHdR, WC2R_indices[i][0], WC2R_indices[i][1], y[c]);
-            c ++;
-        }
-        for (i = 0; i < DWC2I; i ++) {
-            WC2I_set(CHdI, WC2I_indices[i][0], WC2I_indices[i][1], y[c]);
-            c ++;
-        }
-
-        for (i = 0; i < NG; i ++) {
-            for (j = 0; j < NG; j ++) {
-                WC1_set(CHudR, i, j, y[c]);
-                c ++;
-            }
-        }
-        for (i = 0; i < NG; i ++) {
-            for (j = 0; j < NG; j ++) {
-                WC1_set(CHudI, i, j, y[c]);
-                c ++;
-            }
-        }
-    }
-
-    //SMEFT class 8_LLLL
-    double CllR[NG * NG * NG * NG], CllI[NG * NG * NG * NG], Cqq1R[NG * NG * NG * NG], Cqq1I[NG * NG * NG * NG],
-            Cqq3R[NG * NG * NG * NG], Cqq3I[NG * NG * NG * NG];
-
-    double Clq1R[NG * NG * NG * NG];
-    double Clq1I[NG * NG * NG * NG];
-    double Clq3R[NG * NG * NG * NG];
-    double Clq3I[NG * NG * NG * NG];
-
-    for (a = 0; a < DWC6R; a ++) {
-        WC6R_set(CllR, WC6R_indices[a][0], WC6R_indices[a][1],
-                WC6R_indices[a][2], WC6R_indices[a][3], y[c]);
-        c ++;
-    }
-    for (a = 0; a < DWC6I; a ++) {
-        WC6I_set(CllI, WC6I_indices[a][0], WC6I_indices[a][1],
-                WC6I_indices[a][2], WC6I_indices[a][3], y[c]);
-        c ++;
-    }
-    for (a = 0; a < DWC6R; a ++) {
-        WC6R_set(Cqq1R, WC6R_indices[a][0], WC6R_indices[a][1],
-                WC6R_indices[a][2], WC6R_indices[a][3], y[c]);
-        c ++;
-    }
-    for (a = 0; a < DWC6I; a ++) {
-        WC6I_set(Cqq1I, WC6I_indices[a][0], WC6I_indices[a][1],
-                WC6I_indices[a][2], WC6I_indices[a][3], y[c]);
-        c ++;
-    }
-    for (a = 0; a < DWC6R; a ++) {
-        WC6R_set(Cqq3R, WC6R_indices[a][0], WC6R_indices[a][1],
-                WC6R_indices[a][2], WC6R_indices[a][3], y[c]);
-        c ++;
-    }
-    for (a = 0; a < DWC6I; a ++) {
-        WC6I_set(Cqq3I, WC6I_indices[a][0], WC6I_indices[a][1],
-                WC6I_indices[a][2], WC6I_indices[a][3], y[c]);
-        c ++;
-    }
-    for (a = 0; a < DWC7R; a ++) {
-        WC7R_set(Clq1R, WC7R_indices[a][0], WC7R_indices[a][1],
-                WC7R_indices[a][2], WC7R_indices[a][3], y[c]);
-        c ++;
-    }
-    for (a = 0; a < DWC7I; a ++) {
-        WC7I_set(Clq1I, WC7I_indices[a][0], WC7I_indices[a][1],
-                WC7I_indices[a][2], WC7I_indices[a][3], y[c]);
-        c ++;
-    }
-    for (a = 0; a < DWC7R; a ++) {
-        WC7R_set(Clq3R, WC7R_indices[a][0], WC7R_indices[a][1],
-                WC7R_indices[a][2], WC7R_indices[a][3], y[c]);
-        c ++;
-    }
-    for (a = 0; a < DWC7I; a ++) {
-        WC7I_set(Clq3I, WC7I_indices[a][0], WC7I_indices[a][1],
-                WC7I_indices[a][2], WC7I_indices[a][3], y[c]);
-        c ++;
-    }
-
-    //SMEFT class 8_RRRR
-    double CuuR[NG * NG * NG * NG];
-    double CuuI[NG * NG * NG * NG];
-    double CeeR[NG * NG * NG * NG];
-    double CeeI[NG * NG * NG * NG];
-    double CddR[NG * NG * NG * NG];
-    double CddI[NG * NG * NG * NG];
-    double CeuR[NG * NG * NG * NG];
-    double CeuI[NG * NG * NG * NG];
-    double CedR[NG * NG * NG * NG];
-    double CedI[NG * NG * NG * NG];
-    double Cud1R[NG * NG * NG * NG];
-    double Cud1I[NG * NG * NG * NG];
-    double Cud8R[NG * NG * NG * NG];
-    double Cud8I[NG * NG * NG * NG];
-
-
-
-    for (a = 0; a < DWC8R; a ++) {
-        WC8R_set(CeeR, WC8R_indices[a][0], WC8R_indices[a][1],
-                WC8R_indices[a][2], WC8R_indices[a][3], y[c]);
-        c ++;
-    }
-    for (a = 0; a < DWC8I; a ++) {
-        WC8I_set(CeeI, WC8I_indices[a][0], WC8I_indices[a][1],
-                WC8I_indices[a][2], WC8I_indices[a][3], y[c]);
-        c ++;
-    }
-
-    for (a = 0; a < DWC6R; a ++) {
-        WC6R_set(CuuR, WC6R_indices[a][0], WC6R_indices[a][1],
-                WC6R_indices[a][2], WC6R_indices[a][3], y[c]);
-        c ++;
-    }
-    for (a = 0; a < DWC6I; a ++) {
-        WC6I_set(CuuI, WC6I_indices[a][0], WC6I_indices[a][1],
-                WC6I_indices[a][2], WC6I_indices[a][3], y[c]);
-        c ++;
-    }
-
-    for (a = 0; a < DWC6R; a ++) {
-        WC6R_set(CddR, WC6R_indices[a][0], WC6R_indices[a][1],
-                WC6R_indices[a][2], WC6R_indices[a][3], y[c]);
-        c ++;
-    }
-    for (a = 0; a < DWC6I; a ++) {
-        WC6I_set(CddI, WC6I_indices[a][0], WC6I_indices[a][1],
-                WC6I_indices[a][2], WC6I_indices[a][3], y[c]);
-        c ++;
-    }
-
-
-
-    for (a = 0; a < DWC7R; a ++) {
-        WC7R_set(CeuR, WC7R_indices[a][0], WC7R_indices[a][1],
-                WC7R_indices[a][2], WC7R_indices[a][3], y[c]);
-        c ++;
-
-    }
-    for (a = 0; a < DWC7I; a ++) {
-        WC7I_set(CeuI, WC7I_indices[a][0], WC7I_indices[a][1],
-                WC7I_indices[a][2], WC7I_indices[a][3], y[c]);
-        c ++;
-    }
-
-
-    for (a = 0; a < DWC7R; a ++) {
-        WC7R_set(CedR, WC7R_indices[a][0], WC7R_indices[a][1],
-                WC7R_indices[a][2], WC7R_indices[a][3], y[c]);
-        c ++;
-    }
-    for (a = 0; a < DWC7I; a ++) {
-        WC7I_set(CedI, WC7I_indices[a][0], WC7I_indices[a][1],
-                WC7I_indices[a][2], WC7I_indices[a][3], y[c]);
-        c ++;
-    }
-
-
-    for (a = 0; a < DWC7R; a ++) {
-        WC7R_set(Cud1R, WC7R_indices[a][0], WC7R_indices[a][1],
-                WC7R_indices[a][2], WC7R_indices[a][3], y[c]);
-        c ++;
-    }
-    for (a = 0; a < DWC7I; a ++) {
-        WC7I_set(Cud1I, WC7I_indices[a][0], WC7I_indices[a][1],
-                WC7I_indices[a][2], WC7I_indices[a][3], y[c]);
-        c ++;
-    }
-
-
-    for (a = 0; a < DWC7R; a ++) {
-        WC7R_set(Cud8R, WC7R_indices[a][0], WC7R_indices[a][1],
-                WC7R_indices[a][2], WC7R_indices[a][3], y[c]);
-        c ++;
-    }
-    for (a = 0; a < DWC7I; a ++) {
-        WC7I_set(Cud8I, WC7I_indices[a][0], WC7I_indices[a][1],
-                WC7I_indices[a][2], WC7I_indices[a][3], y[c]);
-        c ++;
-    }
-
-    //SMEFT class 8_LLRR
-    double CleR[NG * NG * NG * NG];
-    double CleI[NG * NG * NG * NG];
-    double CluR[NG * NG * NG * NG];
-    double CluI[NG * NG * NG * NG];
-    double CldR[NG * NG * NG * NG];
-    double CldI[NG * NG * NG * NG];
-    double CqeR[NG * NG * NG * NG];
-    double CqeI[NG * NG * NG * NG];
-    double Cqu1R[NG * NG * NG * NG];
-    double Cqu1I[NG * NG * NG * NG];
-    double Cqu8R[NG * NG * NG * NG];
-    double Cqu8I[NG * NG * NG * NG];
-    double Cqd1R[NG * NG * NG * NG];
-    double Cqd1I[NG * NG * NG * NG];
-    double Cqd8R[NG * NG * NG * NG];
-    double Cqd8I[NG * NG * NG * NG];
-
-
-
-    {
-        for (a = 0; a < DWC7R; a ++) {
-            WC7R_set(CleR, WC7R_indices[a][0], WC7R_indices[a][1],
-                    WC7R_indices[a][2], WC7R_indices[a][3], y[c]);
-            c ++;
-        }
-        for (a = 0; a < DWC7I; a ++) {
-            WC7I_set(CleI, WC7I_indices[a][0], WC7I_indices[a][1],
-                    WC7I_indices[a][2], WC7I_indices[a][3], y[c]);
-            c ++;
-        }
-        for (a = 0; a < DWC7R; a ++) {
-            WC7R_set(CluR, WC7R_indices[a][0], WC7R_indices[a][1],
-                    WC7R_indices[a][2], WC7R_indices[a][3], y[c]);
-            c ++;
-        }
-        for (a = 0; a < DWC7I; a ++) {
-            WC7I_set(CluI, WC7I_indices[a][0], WC7I_indices[a][1],
-                    WC7I_indices[a][2], WC7I_indices[a][3], y[c]);
-            c ++;
-        }
-
-        for (a = 0; a < DWC7R; a ++) {
-            WC7R_set(CldR, WC7R_indices[a][0], WC7R_indices[a][1],
-                    WC7R_indices[a][2], WC7R_indices[a][3], y[c]);
-            c ++;
-        }
-        for (a = 0; a < DWC7I; a ++) {
-            WC7I_set(CldI, WC7I_indices[a][0], WC7I_indices[a][1],
-                    WC7I_indices[a][2], WC7I_indices[a][3], y[c]);
-            c ++;
-        }
-        for (a = 0; a < DWC7R; a ++) {
-            WC7R_set(CqeR, WC7R_indices[a][0], WC7R_indices[a][1],
-                    WC7R_indices[a][2], WC7R_indices[a][3], y[c]);
-            c ++;
-        }
-        for (a = 0; a < DWC7I; a ++) {
-            WC7I_set(CqeI, WC7I_indices[a][0], WC7I_indices[a][1],
-                    WC7I_indices[a][2], WC7I_indices[a][3], y[c]);
-            c ++;
-        }
-
-        for (a = 0; a < DWC7R; a ++) {
-            WC7R_set(Cqu1R, WC7R_indices[a][0], WC7R_indices[a][1],
-                    WC7R_indices[a][2], WC7R_indices[a][3], y[c]);
-            c ++;
-        }
-        for (a = 0; a < DWC7I; a ++) {
-            WC7I_set(Cqu1I, WC7I_indices[a][0], WC7I_indices[a][1],
-                    WC7I_indices[a][2], WC7I_indices[a][3], y[c]);
-            c ++;
-        }
-        for (a = 0; a < DWC7R; a ++) {
-            WC7R_set(Cqu8R, WC7R_indices[a][0], WC7R_indices[a][1],
-                    WC7R_indices[a][2], WC7R_indices[a][3], y[c]);
-            c ++;
-        }
-        for (a = 0; a < DWC7I; a ++) {
-            WC7I_set(Cqu8I, WC7I_indices[a][0], WC7I_indices[a][1],
-                    WC7I_indices[a][2], WC7I_indices[a][3], y[c]);
-            c ++;
-        }
-
-        for (a = 0; a < DWC7R; a ++) {
-            WC7R_set(Cqd1R, WC7R_indices[a][0], WC7R_indices[a][1],
-                    WC7R_indices[a][2], WC7R_indices[a][3], y[c]);
-            c ++;
-        }
-        for (a = 0; a < DWC7I; a ++) {
-            WC7I_set(Cqd1I, WC7I_indices[a][0], WC7I_indices[a][1],
-                    WC7I_indices[a][2], WC7I_indices[a][3], y[c]);
-            c ++;
-        }
-        for (a = 0; a < DWC7R; a ++) {
-            WC7R_set(Cqd8R, WC7R_indices[a][0], WC7R_indices[a][1],
-                    WC7R_indices[a][2], WC7R_indices[a][3], y[c]);
-            c ++;
-        }
-        for (a = 0; a < DWC7I; a ++) {
-            WC7I_set(Cqd8I, WC7I_indices[a][0], WC7I_indices[a][1],
-                    WC7I_indices[a][2], WC7I_indices[a][3], y[c]);
-            c ++;
-        }
-    }
-
-
-    //SMEFT class 8_LRRL
-    double CledqR[NG * NG * NG * NG], CledqI[NG * NG * NG * NG];
-
-    for (i = 0; i < NG; i ++) {
-        for (j = 0; j < NG; j ++) {
-            for (k = 0; k < NG; k ++) {
-                for (l = 0; l < NG; l ++) {
-//                    CledqR[NG * NG * NG * i + NG * NG * j + NG * k + l] = y[c];
-//                    CledqI[NG * NG * NG * i + NG * NG * j + NG * k + l] = y[c + NG * NG * NG * NG];
-                WC5_set(CledqR, i, j, k, l, y[c]);
-                WC5_set(CledqI, i, j, k, l, y[c +  NG * NG * NG * NG]);
-                    c ++;
-                }
-            }
-        }
-    }
-    c += NG * NG * NG*NG;
-
-    //SMEFT class 8_LRLR
-
-    double Cquqd1R[NG * NG * NG * NG], Cquqd1I[NG * NG * NG * NG],
-            Cquqd8R[NG * NG * NG * NG], Cquqd8I[NG * NG * NG * NG],
-            Clequ1R[NG * NG * NG * NG], Clequ1I[NG * NG * NG * NG],
-            Clequ3R[NG * NG * NG * NG], Clequ3I[NG * NG * NG * NG];
-
-    for (i = 0; i < NG; i ++) {
-        for (j = 0; j < NG; j ++) {
-            for (k = 0; k < NG; k ++) {
-                for (l = 0; l < NG; l ++) {
-                    a = 0;
-                    WC5_set(Cquqd1R, i, j, k, l, y[c + a * NG * NG * NG * NG]);
-                    a ++;
-                    WC5_set(Cquqd1I, i, j, k, l, y[c + a * NG * NG * NG * NG]);
-                    a ++;
-                    WC5_set(Cquqd8R, i, j, k, l, y[c + a * NG * NG * NG * NG]);
-                    a ++;
-                    WC5_set(Cquqd8I, i, j, k, l, y[c + a * NG * NG * NG * NG]);
-                    a ++;
-                    WC5_set(Clequ1R, i, j, k, l, y[c + a * NG * NG * NG * NG]);
-                    a ++;
-                    WC5_set(Clequ1I, i, j, k, l, y[c + a * NG * NG * NG * NG]);
-                    a ++;
-                    WC5_set(Clequ3R, i, j, k, l, y[c + a * NG * NG * NG * NG]);
-                    a ++;
-                    WC5_set(Clequ3I, i, j, k, l, y[c + a * NG * NG * NG * NG]);
-                    a ++;
-                    c ++;
-                }
-            }
-        }
-    }
-
-    c += NG * NG * NG * NG * (2 * N8_LRLR - 1);
-
-    //Auxiliary quantities: 
-
-    //Powers and products of gauge couplings
-    double g12 = g1*g1;
-    double g22 = g2*g2;
-    double g32 = g3*g3;
-    double g1g3 = g1*g3;
-    double g1g2 = g1*g2;
-    double g2g3 = g2*g3;
-
-    double gammaH = 0.; //Higgs wavefunction normalization  
-    double H = 0.; //scalar yukawa-trace dependent appearing in lambda RGE
-    double gqR[NG][NG] = {
-        {0.}
-    }; //wavefunction ren. const. of q 
-    double gqI[NG][NG] = {
-        {0.}
-    };
-    double glR[NG][NG] = {
-        {0.}
-    }; //wavefunction ren. const. of l 
-    double glI[NG][NG] = {
-        {0.}
-    };
-    double guR[NG][NG] = {
-        {0.}
-    }; //wavefunction ren. const. of u
-    double guI[NG][NG] = {
-        {0.}
-    };
-    double gdR[NG][NG] = {
-        {0.}
-    }; //wavefunction ren. const. of d 
-    double gdI[NG][NG] = {
-        {0.}
-    };
-    double geR[NG][NG] = {
-        {0.}
-    }; //wavefunction ren. const. of e 
-    double geI[NG][NG] = {
-        {0.}
-    };
-    double yudyuR[NG][NG] = {
-        {0.}
-    }; //yu^dag yu 
-    double yudyuI[NG][NG] = {
-        {0.}
-    };
-    double yddydR[NG][NG] = {
-        {0.}
-    }; //yd^dag yd 
-    double yddydI[NG][NG] = {
-        {0.}
-    };
-    double yedyeR[NG][NG] = {
-        {0.}
-    }; //ye^dag ye 
-    double yedyeI[NG][NG] = {
-        {0.}
-    };
-    double ydyudR[NG][NG] = {
-        {0.}
-    }; //yd yu^dag
-    double ydyudI[NG][NG] = {
-        {0.}
-    };
-    double yuyddR[NG][NG] = {
-        {0.}
-    }; //yu yd^dag
-    double yuyddI[NG][NG] = {
-        {0.}
-    };
-
-    //3 Yukawa matrices product
-
-    double yuyudyuR[NG][NG] = {
-        {0.}
-    }; //yu yu^dag yu
-    double yuyudyuI[NG][NG] = {
-        {0.}
-    };
-    double yudyuyudR[NG][NG] = {
-        {0.}
-    }; //yu^dag yu yu^dag
-    double yudyuyudI[NG][NG] = {
-        {0.}
-    };
-    double ydyddydR[NG][NG] = {
-        {0.}
-    }; //yd yd^dag yd
-    double ydyddydI[NG][NG] = {
-        {0.}
-    };
-    double yddydyddR[NG][NG] = {
-        {0.}
-    }; //yd^dag yd yd^dag
-    double yddydyddI[NG][NG] = {
-        {0.}
-    };
-    double yeyedyeR[NG][NG] = {
-        {0.}
-    }; //ye ye^dag ye
-    double yeyedyeI[NG][NG] = {
-        {0.}
-    };
-    double yedyeyedR[NG][NG] = {
-        {0.}
-    }; //ye^dag ye ye^dag
-    double yedyeyedI[NG][NG] = {
-        {0.}
-    };
-
-    double yddydyudR[NG][NG] = {
-        {0.}
-    }; // yd^dag yd yu^dag
-    double yddydyudI[NG][NG] = {
-        {0.}
-    };
-    double yudyuyddR[NG][NG] = {
-        {0.}
-    }; // yu^dag yu yd^dag
-    double yudyuyddI[NG][NG] = {
-        {0.}
-    };
-
-
-    //Real numbers defined in (A.3) https://arxiv.org/abs/1310.4838 
-    double eta1 = 0.;
-    double eta2 = 0.;
-    double eta3 = 0.;
-    double eta4 = 0.;
-    double eta5 = 0.;
-
-    //Complex matrices defined in (A.4) https://arxiv.org/abs/1310.4838 
-    double xieR[NG][NG] = {
-        {0.}
-    };
-    double xieI[NG][NG] = {
-        {0.}
-    };
-    double xiuR[NG][NG] = {
-        {0.}
-    };
-    double xiuI[NG][NG] = {
-        {0.}
-    };
-    double xidR[NG][NG] = {
-        {0.}
-    };
-    double xidI[NG][NG] = {
-        {0.}
-    };
-
-
-    //Products of Yukawas 
-    for (i = 0; i < NG; i ++) {
-        for (j = 0; j < NG; j ++) {
-            for (a = 0; a < NG; a ++) {
-                guR[i][j] += yuR[i][a] * yudagR[a][j] - yuI[i][a] * yudagI[a][j];
-                guI[i][j] += yuI[i][a] * yudagR[a][j] + yuR[i][a] * yudagI[a][j];
-                yudyuR[i][j] += yudagR[i][a] * yuR[a][j] - yudagI[i][a] * yuI[a][j];
-                yudyuI[i][j] += yudagI[i][a] * yuR[a][j] + yudagR[i][a] * yuI[a][j];
-
-                gdR[i][j] += ydR[i][a] * yddagR[a][j] - ydI[i][a] * yddagI[a][j];
-                gdI[i][j] += ydI[i][a] * yddagR[a][j] + ydR[i][a] * yddagI[a][j];
-                yddydR[i][j] += yddagR[i][a] * ydR[a][j] - yddagI[i][a] * ydI[a][j];
-                yddydI[i][j] += yddagI[i][a] * ydR[a][j] + yddagR[i][a] * ydI[a][j];
-
-                geR[i][j] += yeR[i][a] * yedagR[a][j] - yeI[i][a] * yedagI[a][j];
-                geI[i][j] += yeI[i][a] * yedagR[a][j] + yeR[i][a] * yedagI[a][j];
-                yedyeR[i][j] += yedagR[i][a] * yeR[a][j] - yedagI[i][a] * yeI[a][j];
-                yedyeI[i][j] += yedagI[i][a] * yeR[a][j] + yedagR[i][a] * yeI[a][j];
-
-                ydyudR[i][j] += ydR[i][a] * yudagR[a][j] - ydI[i][a] * yudagI[a][j];
-                ydyudI[i][j] += ydI[i][a] * yudagR[a][j] + ydR[i][a] * yudagI[a][j];
-            }
-        }
-    }
-
-
-    for (i = 0; i < NG; i ++) {
-        for (j = 0; j < NG; j ++) {
-            gqR[i][j] = 0.5 * (yudyuR[i][j] + yddydR[i][j]);
-            gqI[i][j] = 0.5 * (yudyuI[i][j] + yddydI[i][j]);
-            glR[i][j] = 0.5 * yedyeR[i][j];
-            glI[i][j] = 0.5 * yedyeI[i][j];
-
-            for (a = 0; a < NG; a ++) {
-                yuyudyuR[i][j] += guR[i][a] * yuR[a][j] - guI[i][a] * yuI[a][j];
-                yuyudyuI[i][j] += guI[i][a] * yuR[a][j] + guR[i][a] * yuI[a][j];
-                ydyddydR[i][j] += gdR[i][a] * ydR[a][j] - gdI[i][a] * ydI[a][j];
-                ydyddydI[i][j] += gdI[i][a] * ydR[a][j] + gdR[i][a] * ydI[a][j];
-                yeyedyeR[i][j] += geR[i][a] * yeR[a][j] - geI[i][a] * yeI[a][j];
-                yeyedyeI[i][j] += geI[i][a] * yeR[a][j] + geR[i][a] * yeI[a][j];
-
-                yddydyudR[i][j] += yddydR[i][a] * yudagR[a][j] - yddydI[i][a] * yudagI[a][j];
-                yddydyudI[i][j] += yddydI[i][a] * yudagR[a][j] + yddydR[i][a] * yudagI[a][j];
-                yudyuyddR[i][j] += yudyuR[i][a] * yddagR[a][j] - yudyuI[i][a] * yddagI[a][j];
-                yudyuyddI[i][j] += yudyuI[i][a] * yddagR[a][j] + yudyuR[i][a] * yddagI[a][j];
-
-            }
-        }
-    }
-
-    for (i = 0; i < NG; i ++) {
-        for (j = 0; j < NG; j ++) {
-            yudyuyudR[i][j] = yuyudyuR[j][i];
-            yudyuyudI[i][j] = - yuyudyuI[j][i];
-            yedyeyedR[i][j] = yeyedyeR[j][i];
-            yedyeyedI[i][j] = - yeyedyeI[j][i];
-            yddydyddR[i][j] = ydyddydR[j][i];
-            yddydyddI[i][j] = - ydyddydI[j][i];
-            yuyddR[i][j] = ydyudR[j][i];
-            yuyddI[i][j] = - ydyudI[j][i];
-
-        }
-    }
-
-    for (r = 0; r < NG; r ++) {
-        for (s = 0; s < NG; s ++) {
-            eta1 += + 0.5 * NC * (
-                    + WC1(CdHR, r, s) * ydR[s][r] - WC1(CdHI, r, s) * ydI[s][r]
-                    + WC1(CdHR, r, s) * yddagR[r][s] + WC1(CdHI, r, s) * yddagI[r][s]
-                    )
-                    + 0.5 * NC * (
-                    + WC1(CuHR, r, s) * yuR[s][r] - WC1(CuHI, r, s) * yuI[s][r]
-                    + WC1(CuHR, r, s) * yudagR[r][s] + WC1(CuHI, r, s) * yudagI[r][s]
-                    )
-                    + 0.5 * (
-                    + WC1(CeHR, r, s) * yeR[s][r] - WC1(CeHI, r, s) * yeI[s][r]
-                    + WC1(CeHR, r, s) * yedagR[r][s] + WC1(CeHI, r, s) * yedagI[r][s]
-                    );
-
-            eta2 += - 2. * NC * (
-                    + WC2R(CHq3R, r, s)*(yudyuR[s][r] + yddydR[s][r])
-                    - WC2I(CHq3I, r, s)*(yudyuI[s][r] + yddydI[s][r])
-                    )
-                    + NC * (
-                    + WC1(CHudR, r, s) * ydyudR[s][r] - WC1(CHudI, r, s) * ydyudI[s][r]
-                    + WC1(CHudR, s, r) * yuyddR[s][r] + WC1(CHudI, s, r) * yuyddI[s][r]
-                    )
-                    - 2. * (
-                    + WC2R(CHl3R, r, s)*(yedyeR[s][r])
-                    - WC2I(CHl3I, r, s)*(yedyeI[s][r])
-                    );
-
-            eta3 += + NC * (
-                    + WC2R(CHq1R, r, s)*(yddydR[s][r] - yudyuR[s][r])
-                    - WC2I(CHq1I, r, s)*(yddydI[s][r] - yudyuI[s][r])
-                    )
-                    + 3. * NC * (
-                    + WC2R(CHq3R, r, s)*(yudyuR[s][r] + yddydR[s][r])
-                    - WC2I(CHq3I, r, s)*(yudyuI[s][r] + yddydI[s][r])
-                    )
-                    + NC * (
-                    + WC2R(CHuR, r, s) * guR[s][r] - WC2I(CHuI, r, s) * guI[s][r])
-                    - NC * (
-                    + WC2R(CHdR, r, s) * gdR[s][r] - WC2I(CHdI, r, s) * gdI[s][r])
-                    - NC * (
-                    + WC1(CHudR, r, s) * ydyudR[s][r] - WC1(CHudI, r, s) * ydyudI[s][r]
-                    + WC1(CHudR, s, r) * yuyddR[s][r] + WC1(CHudI, s, r) * yuyddI[s][r]
-                    )
-                    + (
-                    + (3. * WC2R(CHl3R, r, s) + WC2R(CHl1R, r, s)) * yedyeR[s][r]
-                    -(3. * WC2I(CHl3I, r, s) + WC2I(CHl1I, r, s)) * yedyeI[s][r]
-                    )
-                    -(WC2R(CHeR, r, s) * geR[s][r] - WC2I(CHeI, r, s) * geI[s][r]);
-
-            eta4 += 4. * NC * (
-                    + WC2R(CHq1R, r, s)*(yddydR[s][r] - yudyuR[s][r])
-                    - WC2I(CHq1I, r, s)*(yddydI[s][r] - yudyuI[s][r])
-                    )
-                    + 4. * NC * (
-                    + WC2R(CHuR, r, s) * guR[s][r] - WC2I(CHuI, r, s) * guI[s][r])
-                    - 4. * NC * (
-                    + WC2R(CHdR, r, s) * gdR[s][r] - WC2I(CHdI, r, s) * gdI[s][r])
-                    + 2. * NC * (
-                    + WC1(CHudR, r, s) * ydyudR[s][r] - WC1(CHudI, r, s) * ydyudI[s][r]
-                    + WC1(CHudR, s, r) * yuyddR[s][r] + WC1(CHudI, s, r) * yuyddI[s][r]
-                    )
-                    + 4. * (
-                    + WC2R(CHl1R, r, s) * yedyeR[s][r] - WC2I(CHl1I, r, s) * yedyeI[s][r]
-                    )
-                    - 4. *
-                    (WC2R(CHeR, r, s) * geR[s][r] - WC2I(CHeI, r, s) * geI[s][r]);
-
-
-            eta5 +=
-                    + 0.5 * NC * (
-                    + (+ WC1(CdHR, r, s) * ydI[s][r] + WC1(CdHI, r, s) * ydR[s][r])
-                    -(+ WC1(CdHR, r, s) * yddagI[r][s] - WC1(CdHI, r, s) * yddagR[r][s])
-                    )
-                    - 0.5 * NC * (
-                    + (+ WC1(CuHR, r, s) * yuI[s][r] + WC1(CuHI, r, s) * yuR[s][r])
-                    -(+ WC1(CuHR, r, s) * yudagI[r][s] - WC1(CuHI, r, s) * yudagR[r][s])
-                    )
-                    + 0.5 * (
-                    + (+ WC1(CeHR, r, s) * yeI[s][r] + WC1(CeHI, r, s) * yeR[s][r])
-                    -(+ WC1(CeHR, r, s) * yedagI[r][s] - WC1(CeHI, r, s) * yedagR[r][s])
-                    );
-        }
-    }
-
-
-    //gammaH
-    for (i = 0; i < NG; i ++) {
-        gammaH += yedyeR[i][i] + NC * (yudyuR[i][i] + yddydR[i][i]);
-        for (j = 0; j < NG; j ++) {
-            H += yedyeR[i][j] * yedyeR[j][i] - yedyeI[i][j] * yedyeI[j][i]
-                    + NC * (yudyuR[i][j] * yudyuR[j][i] - yudyuI[i][j] * yudyuI[j][i]
-                    + yddydR[i][j] * yddydR[j][i] - yddydI[i][j] * yddydI[j][i]);
-        }
-    }
-
-    //xiB defined in (C.1) https://arxiv.org/abs/1312.2014
-    double xiB = + FOUR_THIRDS * Yh * (CHBOX + CHD)
-            + EIGHT_THIRDS * (
-            + 2. * Yl * (WC2R(CHl1R, 0, 0) + WC2R(CHl1R, 1, 1) + WC2R(CHl1R, 2, 2))
-            + 2. * Yq * NC * (WC2R(CHq1R, 0, 0) + WC2R(CHq1R, 1, 1) + WC2R(CHq1R, 2, 2))
-            + Ye * (WC2R(CHeR, 0, 0) + WC2R(CHeR, 1, 1) + WC2R(CHeR, 2, 2))
-            + Yu * NC * (WC2R(CHuR, 0, 0) + WC2R(CHuR, 1, 1) + WC2R(CHuR, 2, 2))
-            + Yd * NC * (WC2R(CHdR, 0, 0) + WC2R(CHdR, 1, 1) + WC2R(CHdR, 2, 2))
-            );
-
-    //xiu,xid,xid
-    for (p = 0; p < NG; p ++) {
-        for (t = 0; t < NG; t ++) {
-            //2 summed indices 
-            for (r = 0; r < NG; r ++) {
-                for (s = 0; s < NG; s ++) {
-                    xieR[p][t] += 2. * (WC7R(CleR, p, r, s, t) * yeR[s][r] + WC7I(CleI, p, r, s, t) * yeI[s][r])
-                            - NC * (WC5(CledqR, p, t, s, r) * ydR[s][r] + WC5(CledqI, p, t, s, r) * ydI[s][r])
-                            + NC * (WC5(Clequ1R, p, t, s, r) * yuR[r][s] - WC5(Clequ1I, p, t, s, r) * yuI[r][s]);
-                    xieI[p][t] += 2. * (- WC7R(CleR, p, r, s, t) * yeI[s][r] + WC7I(CleI, p, r, s, t) * yeR[s][r])
-                            - NC * (- WC5(CledqR, p, t, s, r) * ydI[s][r] + WC5(CledqI, p, t, s, r) * ydR[s][r])
-                            + NC * (WC5(Clequ1R, p, t, s, r) * yuI[r][s] + WC5(Clequ1I, p, t, s, r) * yuR[r][s]);
-
-                    xidR[p][t] += 2. * ((WC7R(Cqd1R, p, r, s, t) + cF3 * WC7R(Cqd8R, p, r, s, t)) * ydR[s][r]
-                            +(WC7I(Cqd1I, p, r, s, t) + cF3 * WC7I(Cqd8I, p, r, s, t)) * ydI[s][r])
-                            -(
-                            (NC * WC5(Cquqd1R, s, r, p, t) + 0.5 * WC5(Cquqd1R, p, r, s, t)
-                            + 0.5 * cF3 * WC5(Cquqd8R, p, r, s, t)) * yuR[r][s]
-
-                            -(NC * WC5(Cquqd1I, s, r, p, t) + 0.5 * WC5(Cquqd1I, p, r, s, t)
-                            + 0.5 * cF3 * WC5(Cquqd8I, p, r, s, t)) * yuI[r][s]
-                            )
-                            -(WC5(CledqR, s, r, t, p) * yeR[r][s] - WC5(CledqI, s, r, t, p) * yeI[r][s]);
-
-                    xidI[p][t] += 2. * (- (WC7R(Cqd1R, p, r, s, t) + cF3 * WC7R(Cqd8R, p, r, s, t)) * ydI[s][r]
-                            +(WC7I(Cqd1I, p, r, s, t) + cF3 * WC7I(Cqd8I, p, r, s, t)) * ydR[s][r])
-                            -(
-                            (NC * WC5(Cquqd1R, s, r, p, t) + 0.5 * WC5(Cquqd1R, p, r, s, t)
-                            + 0.5 * cF3 * WC5(Cquqd8R, p, r, s, t)) * yuI[r][s]
-                            +(NC * WC5(Cquqd1I, s, r, p, t) + 0.5 * WC5(Cquqd1I, p, r, s, t)
-                            + 0.5 * cF3 * WC5(Cquqd8I, p, r, s, t)) * yuR[r][s]
-                            )
-                            -(- WC5(CledqR, s, r, t, p) * yeI[r][s] - WC5(CledqI, s, r, t, p) * yeR[r][s]);
-
-                    xiuR[p][t] += 2. * (
-                            (WC7R(Cqu1R, p, r, s, t) + cF3 * WC7R(Cqu8R, p, r, s, t)) * yuR[s][r]
-                            +(WC7I(Cqu1I, p, r, s, t) + cF3 * WC7I(Cqu8I, p, r, s, t)) * yuI[s][r]
-                            )
-                            -(
-                            (NC * WC5(Cquqd1R, p, t, s, r) + 0.5 * WC5(Cquqd1R, s, t, p, r)
-                            + 0.5 * cF3 * WC5(Cquqd8R, s, t, p, r)) * ydR[r][s]
-                            -(NC * WC5(Cquqd1I, p, t, s, r) + 0.5 * WC5(Cquqd1I, s, t, p, r)
-                            + 0.5 * cF3 * WC5(Cquqd8I, s, t, p, r)) * ydI[r][s]
-                            )
-                            +(WC5(Clequ1R, s, r, p, t) * yeR[r][s] - WC5(Clequ1I, s, r, p, t) * yeI[r][s]);
-                    xiuI[p][t] += 2. * (- (WC7R(Cqu1R, p, r, s, t) + cF3 * WC7R(Cqu8R, p, r, s, t)) * yuI[s][r]
-                            +(WC7I(Cqu1I, p, r, s, t) + cF3 * WC7I(Cqu8I, p, r, s, t)) * yuR[s][r])
-                            -((NC * WC5(Cquqd1R, p, t, s, r) + 0.5 * WC5(Cquqd1R, s, t, p, r)
-                            + 0.5 * cF3 * WC5(Cquqd8R, s, t, p, r)) * ydI[r][s]
-                            +(NC * WC5(Cquqd1I, p, t, s, r) + 0.5 * WC5(Cquqd1I, s, t, p, r)
-                            + 0.5 * cF3 * WC5(Cquqd8I, s, t, p, r)) * ydR[r][s])
-                            +(WC5(Clequ1R, s, r, p, t) * yeI[r][s] + WC5(Clequ1I, s, r, p, t) * yeR[r][s]);
-                }
-            }
-        }
-    }
-
-
-
-    //------------------------------------
-    //---------------RGE------------------
-    //------------------------------------
-
-    c = 0; //counter restarts from 0 
-
-    //---------RGE GAUGE/HIGGS --------
-
-    //SMEFT contributes to SM beta functions are proportional to mh2.
-    //They are in RGE 1.
-    //SM beta functions for mh2 and lambda are in 
-    //https://arxiv.org/abs/hep-ph/0207271 
-    //mh2,lambda and Yukawas follow the conventions of RGE 1
-
-    {
-        //g2
-        f[c] = (- b02 * g22 //SM
-                - 4. * mh2 * CHW * SMEFTinSMbeta //SMEFT
-                ) * g2 * loop_factor;
-        c ++;
-        //g1
-        f[c] = (- b01 * g12 //SM
-                - 4. * mh2 * CHB * SMEFTinSMbeta //SMEFT
-                ) * g1 * loop_factor;
-        c ++;
-        //g3
-        f[c] = (- b03 * g32 //SM
-                - 4. * mh2 * CHG * SMEFTinSMbeta //SMEFT
-                ) * g3 * loop_factor;
-        c ++;
-
-        //lambda
-        f[c] = lambda * (24. * lambda - 3. * g12 - 9. * g22 + 4. * gammaH)
-                + 0.375 * g12 * g12 + 0.75 * g12 * g22
-                + 1.125 * g22 * g22 - 2. * H //SM
-                + mh2 * (12. * CH + (- 32. * lambda + TEN_THIRDS * g22) * CHBOX
-                + (12. * lambda - 1.5 * g22 + 6. * g12 * Yh2) * CHD + 2. * (eta1 + eta2)
-                + 12. * g22 * cF2 * CHW + 12. * g12 * Yh2 * CHB + 6. * g1g2 * Yh * CHWB
-                + FOUR_THIRDS * g22 * (
-                (WC2R(CHl3R, 0, 0) + WC2R(CHl3R, 1, 1) + WC2R(CHl3R, 2, 2)) +
-                NC * (WC2R(CHq3R, 0, 0) + WC2R(CHq3R, 1, 1) + WC2R(CHq3R, 2, 2)))
-                ) * SMEFTinSMbeta //SMEFT
-                ;
-        f[c] *= loop_factor;
-        c ++;
-        //mh2
-        f[c] = mh2 * (12. * lambda + 2. * gammaH - 1.5 * g12 - 4.5 * g22 //SM  
-                + mh2 * (2. * CHD - 4. * CHBOX) * SMEFTinSMbeta //SMEFT
-                ) * loop_factor;
-        c ++;
-    }
-
-    //---------RGE YUKAWA --------
-    //SM beta functions can be found in
-    // https://arxiv.org/abs/hep-ph/0207271
-    for (i = 0; i < NG; i ++) {
-        for (j = 0; j < NG; j ++) {
-            //Entries without matrix products:      
-            //yuR  
-            f[c ] = (gammaH - (17. / 12.) * g12 - 2.25 * g22 - 8. * g32) * yuR[i][j]
-                    +(3. * WC1(CuHR, j, i) - CHBOX * yuR[i][j]
-                    + 0.5 * CHD * yuR[i][j]) * mh2 * SMEFTinSMbeta
-                    ;
-            //yuI
-            f[c + DF] = (gammaH - (17. / 12.) * g12 - 2.25 * g22 - 8. * g32) * yuI[i][j]
-                    +(- 3. * WC1(CuHI, j, i) - CHBOX * yuI[i][j]
-                    + 0.5 * CHD * yuI[i][j]) * mh2 * SMEFTinSMbeta
-                    ;
-            //ydR     
-            f[c + 2 * DF] = (gammaH - (5. / 12.) * g12 - 2.25 * g22
-                    - 8. * g32) * ydR[i][j]
-                    +(3. * WC1(CdHR, j, i) - CHBOX * ydR[i][j]
-                    + 0.5 * CHD * ydR[i][j]) * mh2 * SMEFTinSMbeta
-                    ;
-            //ydI  
-            f[c + 3 * DF] = (gammaH - (5. / 12.) * g12 - 2.25 * g22
-                    - 8. * g32) * ydI[i][j]
-                    +(- 3. * WC1(CdHI, j, i) - CHBOX * ydI[i][j]
-                    + 0.5 * CHD * ydI[i][j]) * mh2 * SMEFTinSMbeta
-                    ;
-            //yeR
-            f[c + 4 * DF] = (gammaH - 2.25 * g22 - 3.75 * g12) * yeR[i][j]
-                    +(3. * WC1(CeHR, j, i) - CHBOX * yeR[i][j]
-                    + 0.5 * CHD * yeR[i][j]) * mh2 * SMEFTinSMbeta
-                    ;
-            //yeI
-            f[c + 5 * DF] = (gammaH - 2.25 * g22 - 3.75 * g12) * yeI[i][j]
-                    +(- 3. * WC1(CeHI, j, i) - CHBOX * yeI[i][j]
-                    + 0.5 * CHD * yeI[i][j]) * mh2 * SMEFTinSMbeta
-                    ;
-            //Entries with 1 matrix product (1 summed index)
-            for (b = 0; b < NG; b ++) {
-                //yuR
-                f[c ] +=
-                        + 1.5 * (yuR[i][b]*(yudyuR[b][j] - yddydR[b][j])
-                        - yuI[i][b]*(yudyuI[b][j] - yddydI[b][j]))
-                        +(- (yuR[i][b]*(WC2R(CHq1R, b, j) - 3. * WC2R(CHq3R, b, j))
-                        - yuI[i][b]*(WC2I(CHq1I, b, j) - 3. * WC2I(CHq3I, b, j)))
-                        +(WC2R(CHuR, i, b) * yuR[b][j] - WC2I(CHuI, i, b) * yuI[b][j])
-                        - (WC1(CHudR, i, b) * ydR[b][j] - WC1(CHudI, i, b) * ydI[b][j])
-                        ) * mh2 * SMEFTinSMbeta
-                        ;
-                //yuI
-                f[c + DF] += 1.5 * (yuI[i][b]*(yudyuR[b][j] - yddydR[b][j])
-                        + yuR[i][b]*(yudyuI[b][j] - yddydI[b][j]))
-                        +(- (yuI[i][b]*(WC2R(CHq1R, b, j) - 3. * WC2R(CHq3R, b, j))
-                        + yuR[i][b]*(WC2I(CHq1I, b, j) - 3. * WC2I(CHq3I, b, j)))
-                        +(WC2R(CHuR, i, b) * yuI[b][j] + WC2I(CHuI, i, b) * yuR[b][j])
-                        - (WC1(CHudR, i, b) * ydI[b][j] + WC1(CHudI, i, b) * ydR[b][j])
-                        ) * mh2 * SMEFTinSMbeta
-                        ;
-                //ydR       
-                f[c + 2 * DF] += 1.5 * (ydR[i][b]*(yddydR[b][j] - yudyuR[b][j])
-                        - ydI[i][b]*(yddydI[b][j] - yudyuI[b][j]))
-                        +(ydR[i][b]*(WC2R(CHq1R, b, j) + 3. * WC2R(CHq3R, b, j))
-                        - ydI[i][b]*(WC2I(CHq1I, b, j) + 3. * WC2I(CHq3I, b, j))
-                        -(WC2R(CHdR, i, b) * ydR[b][j] - WC2I(CHdI, i, b) * ydI[b][j])
-                        -(yuR[b][j] * WC1(CHudR, b, i) + yuI[b][j] * WC1(CHudI, b, i))
-                        ) * mh2 * SMEFTinSMbeta
-                        ;
-                //ydI 
-                f[c + 3 * DF] += 1.5 * (
-                        ydI[i][b]*(yddydR[b][j] - yudyuR[b][j])
-                        + ydR[i][b]*(yddydI[b][j] - yudyuI[b][j]))
-                        +(ydI[i][b]*(WC2R(CHq1R, b, j) + 3. * WC2R(CHq3R, b, j))
-                        + ydR[i][b]*(WC2I(CHq1I, b, j) + 3. * WC2I(CHq3I, b, j))
-                        -(WC2R(CHdR, i, b) * ydI[b][j] + WC2I(CHdI, i, b) * ydR[b][j])
-                        -(yuI[b][j] * WC1(CHudR, b, i) - yuR[b][j] * WC1(CHudI, b, i))
-                        ) * mh2 * SMEFTinSMbeta
-                        ;
-                //yeR
-                f[c + 4 * DF] += 1.5 * (yeR[i][b]*(yedyeR[b][j])
-                        - yeI[i][b]*(yedyeI[b][j]))
-                        +(yeR[i][b]*(WC2R(CHl1R, b, j) + 3. * WC2R(CHl3R, b, j))
-                        - yeI[i][b]*(WC2I(CHl1I, b, j) + 3. * WC2I(CHl3I, b, j))
-                        -(WC2R(CHeR, i, b) * yeR[b][j] - WC2I(CHeI, i, b) * yeI[b][j])
-                        ) * mh2 * SMEFTinSMbeta
-                        ;
-                //yeI 
-                f[c + 5 * DF] += 1.5 * (yeI[i][b]*(yedyeR[b][j])
-                        + yeR[i][b]*(yedyeI[b][j]))
-                        +(yeI[i][b]*(WC2R(CHl1R, b, j) + 3. * WC2R(CHl3R, b, j))
-                        + yeR[i][b]*(WC2I(CHl1I, b, j) + 3. * WC2I(CHl3I, b, j))
-                        -(WC2R(CHeR, i, b) * yeI[b][j] + WC2I(CHeI, i, b) * yeR[b][j])
-                        ) * mh2 * SMEFTinSMbeta
-                        ;
-
-                for (a = 0; a < NG; a ++) {
-                    //yuR
-                    f[c] += (- 2. * (
-                            (WC7R(Cqu1R, a, j, i, b) + cF3 * WC7R(Cqu8R, a, j, i, b)) * yuR[b][a]
-                            -(WC7I(Cqu1I, a, j, i, b) + cF3 * WC7I(Cqu8I, a, j, i, b)) * yuI[b][a])
-                            -(WC5(Clequ1R, a, b, j, i) * yeR[b][a] - WC5(Clequ1I, a, b, j, i) * yeI[b][a])
-                            + NC * (WC5(Cquqd1R, j, i, a, b) * ydR[b][a] - WC5(Cquqd1I, j, i, a, b) * ydI[b][a])
-                            + 0.5 * (
-                            (WC5(Cquqd1R, a, i, j, b) + cF3 * WC5(Cquqd8R, a, i, j, b)) * ydR[b][a]
-                            -(WC5(Cquqd1I, a, i, j, b) + cF3 * WC5(Cquqd8I, a, i, j, b)) * ydI[b][a]
-                            )
-                            ) * mh2 * SMEFTinSMbeta;
-                    //yuI 
-                    f[c + DF] += (- 2. * (
-                            (WC7R(Cqu1R, a, j, i, b) + cF3 * WC7R(Cqu8R, a, j, i, b)) * yuI[b][a]
-                            +(WC7I(Cqu1I, a, j, i, b) + cF3 * WC7I(Cqu8I, a, j, i, b)) * yuR[b][a])
-                            -(- WC5(Clequ1R, a, b, j, i) * yeI[b][a] - WC5(Clequ1I, a, b, j, i) * yeR[b][a])
-                            + NC * (- WC5(Cquqd1R, j, i, a, b) * ydI[b][a] - WC5(Cquqd1I, j, i, a, b) * ydR[b][a])
-                            + 0.5 * (
-                            - (WC5(Cquqd1R, a, i, j, b) + cF3 * WC5(Cquqd8R, a, i, j, b)) * ydI[b][a]
-                            -(WC5(Cquqd1I, a, i, j, b) + cF3 * WC5(Cquqd8I, a, i, j, b)) * ydR[b][a])
-                            ) * mh2 * SMEFTinSMbeta;
-                    //ydR
-                    f[c + 2 * DF] += (- 2. * (
-                            (WC7R(Cqd1R, a, j, i, b) + cF3 * WC7R(Cqd8R, a, j, i, b)) * ydR[b][a]
-                            -(WC7I(Cqd1I, a, j, i, b) + cF3 * WC7I(Cqd8I, a, j, i, b)) * ydI[b][a])
-                            +(WC5(CledqR, a, b, i, j) * yeR[b][a] - WC5(CledqI, a, b, i, j) * yeI[b][a])
-                            + NC * (WC5(Cquqd1R, a, b, j, i) * yuR[b][a] - WC5(Cquqd1I, a, b, j, i) * yuI[b][a])
-                            + 0.5 * ((WC5(Cquqd1R, j, a, b, i) + cF3 * WC5(Cquqd8R, j, a, b, i)) * yuR[a][b]
-                            -(WC5(Cquqd1I, j, a, b, i) + cF3 * WC5(Cquqd8I, j, a, b, i)) * yuI[a][b])
-                            ) * mh2 * SMEFTinSMbeta;
-                    //ydI
-                    f[c + 3 * DF] += (- 2. * (
-                            (WC7R(Cqd1R, a, j, i, b) + cF3 * WC7R(Cqd8R, a, j, i, b)) * ydI[b][a]
-                            +(WC7I(Cqd1I, a, j, i, b) + cF3 * WC7I(Cqd8I, a, j, i, b)) * ydR[b][a])
-                            +(WC5(CledqR, a, b, i, j) * yeI[b][a] + WC5(CledqI, a, b, i, j) * yeR[b][a])
-                            + NC * (- WC5(Cquqd1R, a, b, j, i) * yuI[b][a] - WC5(Cquqd1I, a, b, j, i) * yuR[b][a])
-                            + 0.5 * (
-                            - (WC5(Cquqd1R, j, a, b, i) + cF3 * WC5(Cquqd8R, j, a, b, i)) * yuI[a][b]
-                            -(WC5(Cquqd1I, j, a, b, i) + cF3 * WC5(Cquqd8I, j, a, b, i)) * yuR[a][b])
-                            ) * mh2 * SMEFTinSMbeta;
-
-                    //yeR
-                    f[c + 4 * DF] += (
-                            - 2. * (WC7R(CleR, a, j, i, b) * yeR[b][a] - WC7I(CleI, a, j, i, b) * yeI[b][a])
-                            + NC * (WC5(CledqR, j, i, a, b) * ydR[a][b] + WC5(CledqI, j, i, a, b) * ydI[a][b])
-                            - NC * (WC5(Clequ1R, j, i, a, b) * yuR[b][a] - WC5(Clequ1I, j, i, a, b) * yuI[b][a])
-                            ) * mh2 * SMEFTinSMbeta;
-                    //yeI
-                    f[c + 5 * DF] += (
-                            - 2. * (WC7R(CleR, a, j, i, b) * yeI[b][a] + WC7I(CleI, a, j, i, b) * yeR[b][a])
-                            + NC * (WC5(CledqR, j, i, a, b) * ydI[a][b] - WC5(CledqI, j, i, a, b) * ydR[a][b])
-                            - NC * (- WC5(Clequ1R, j, i, a, b) * yuI[b][a] - WC5(Clequ1I, j, i, a, b) * yuR[b][a])
-                            ) * mh2 * SMEFTinSMbeta;
-                }
-            }
-
-
-            for (a = 0; a < (2 * Nyukawa); a ++) {
-                f[c + a * DF] *= loop_factor;
-            }
-            c ++;
-        }
-    }
-    c += (2 * Nyukawa - 1) * DF;
-
-
-    //SMEFT RGE are in 
-    //RGE 1 : https://arxiv.org/abs/1308.2627
-    //RGE 2 : https://arxiv.org/abs/1310.4838
-    //RGE 3 : https://arxiv.org/abs/1312.2014
-
-    //----------------------RGE SMEFT class 1-3--------------------------
-    {
-        f[c] = (12. * cA3 - 3. * b03) * g32 * CG * loop_factor; //CG
-        f[c + 1] = (12. * cA3 - 3. * b03) * g32 * CGT * loop_factor; //CGT
-        f[c + 2] = (12. * cA2 - 3. * b02) * g22 * CW * loop_factor; //CW
-        f[c + 3] = (12. * cA2 - 3. * b02) * g22 * CWT * loop_factor; //CWT
-        c += N1;
-
-        //CH
-        f[c] = lambda * (108. * CH + 8. * eta1 + 8. * eta2) //RGEI 
-                - lambda * lambda * (160. * CHBOX - 48. * CHD)
-                + 6. * gammaH*CH;
-        for (i = 0; i < NG; i ++) {
-            for (j = 0; j < NG; j ++) {
-                f[c] += - 4. * NC * (
-                        2. * (WC1(CuHR, i, j) * yuyudyuR[j][i] - WC1(CuHI, i, j) * yuyudyuI[j][i])
-                        + 2. * (WC1(CdHR, i, j) * ydyddydR[j][i] - WC1(CdHI, i, j) * ydyddydI[j][i]))
-                        - 4. * (2. * (WC1(CeHR, i, j) * yeyedyeR[j][i] - WC1(CeHI, i, j) * yeyedyeI[j][i]));
-            }
-        }
-
-        //RGE 3 
-        f[c] += (- 13.5 * g22 - 4.5 * g12) * CH +
-                lambda * ((40. / 3.) * g22 * CHBOX + (- 6. * g22 + 24. * g12 * Yh2) * CHD)
-                - 0.75 * (4. * Yh2 * g12 + g22) * (4. * Yh2 * g12 + g22) * CHD
-                + 12. * lambda * (3. * g22 * CHW + 4. * g12 * Yh2 * CHB + 2 * g1g2 * Yh * CHWB)
-                -(12. * g12 * g22 * Yh2 + 9. * g22 * g22) * CHW
-                - g12 * Yh2 * (48. * g12 * Yh2 + 12. * g22) * CHB
-                - g1g2 * Yh * (24. * g12 * Yh2 + 6. * g22) * CHWB
-                + (16. / 3.) * lambda * g22 * (
-                WC2R(CHl3R, 0, 0) + WC2R(CHl3R, 1, 1) + WC2R(CHl3R, 2, 2)
-                + NC * (WC2R(CHq3R, 0, 0) + WC2R(CHq3R, 1, 1) + WC2R(CHq3R, 2, 2)));
-
-        //CHBOX
-        f[c + 1] = 24. * lambda * CHBOX - (4. * g22 + (16. / 3.) * g12 * Yh2) * CHBOX
-                + (20. / 3.) * g12 * Yh2 * CHD
-                + 2. * g22 * (WC2R(CHl3R, 0, 0) + WC2R(CHl3R, 1, 1) + WC2R(CHl3R, 2, 2)
-                + NC * (WC2R(CHq3R, 0, 0) + WC2R(CHq3R, 1, 1) + WC2R(CHq3R, 2, 2)))
-                + FOUR_THIRDS * g12 * Yh * (NC * (
-                Yu * (WC2R(CHuR, 0, 0) + WC2R(CHuR, 1, 1) + WC2R(CHuR, 2, 2))
-                + Yd * (WC2R(CHdR, 0, 0) + WC2R(CHdR, 1, 1) + WC2R(CHdR, 2, 2))
-                + 2. * Yq * (WC2R(CHq1R, 0, 0) + WC2R(CHq1R, 1, 1) + WC2R(CHq1R, 2, 2)))
-                + Ye * (WC2R(CHeR, 0, 0) + WC2R(CHeR, 1, 1) + WC2R(CHeR, 2, 2))
-                + 2. * Yl * (WC2R(CHl1R, 0, 0) + WC2R(CHl1R, 1, 1) + WC2R(CHl1R, 2, 2)))
-                - 2. * eta3 + 4. * gammaH*CHBOX;
-
-        //CHD
-        f[c + 2] = 12. * lambda * CHD + (80. / 3.) * g12 * Yh2 * CHBOX
-                + (4.5 * g22 - TEN_THIRDS * g12 * Yh2) * CHD
-                + (16. / 3.) * g12 * Yh * (NC * (
-                + Yu * (WC2R(CHuR, 0, 0) + WC2R(CHuR, 1, 1) + WC2R(CHuR, 2, 2))
-                + Yd * (WC2R(CHdR, 0, 0) + WC2R(CHdR, 1, 1) + WC2R(CHdR, 2, 2))
-                + 2. * Yq * (WC2R(CHq1R, 0, 0) + WC2R(CHq1R, 1, 1) + WC2R(CHq1R, 2, 2)))
-                + Ye * (WC2R(CHeR, 0, 0) + WC2R(CHeR, 1, 1) + WC2R(CHeR, 2, 2))
-                + 2. * Yl * (WC2R(CHl1R, 0, 0) + WC2R(CHl1R, 1, 1) + WC2R(CHl1R, 2, 2)))
-                - 2. * eta4 + 4. * gammaH*CHD;
-
-        f[c] *= loop_factor;
-        f[c + 1] *= loop_factor;
-        f[c + 2] *= loop_factor;
-
-        c += N23;
-    }
-    //----------------------RGE SMEFT class 4--------------------------
-
-    {
-        //Entries without matrix products
-
-        //CHG and CHGT
-        f[c] = (12. * lambda + 2. * gammaH
-                - 6. * Yh2 * g12 - 4.5 * g22
-                - 2. * b03 * g32) * CHG;
-        f[c + 4] = (12. * lambda + 2. * gammaH
-                - 6. * Yh2 * g12 - 4.5 * g22
-                - 2. * b03 * g32) * CHGT;
-
-        //CHW and CHWT
-        f[c + 2] = (12. * lambda + 2. * gammaH
-                - 6. * Yh2 * g12 -
-                g22 * (2.5 + 2. * b02)) * CHW
-                - 15. * g22 * g2 * CW + 2. * g1g2 * Yh*CHWB;
-        f[c + 6] = (12. * lambda + 2. * gammaH
-                - 6. * Yh2 * g12 -
-                g22 * (2.5 + 2. * b02)) * CHWT
-                - 15. * g22 * g2 * CWT + 2. * g1g2 * Yh*CHWBT;
-
-        //CHB and CHBT
-        f[c + 1] = (12. * lambda + 2. * gammaH
-                + (2. * Yh2 - 2. * b01) * g12
-                - 4.5 * g22) * CHB
-                + 6. * g1g2 * Yh * CHWB;
-        f[c + 5] = (12. * lambda + 2. * gammaH
-                + (2. * Yh2 - 2. * b01) * g12
-                - 4.5 * g22) * CHBT
-                + 6. * g1g2 * Yh * CHWBT;
-
-        //CHWB and CHWBT
-        f[c + 3] = (4. * lambda + 2. * gammaH
-                - g12 * (2. * Yh2 + b01)
-                + g22 * (4.5 - b02)) * CHWB
-                + 6. * g1 * g22 * Yh * CW
-                + 4. * g1g2 * Yh * (CHB + CHW);
-
-        f[c + 7] = (4. * lambda + 2. * gammaH
-                - g12 * (2 * Yh2 + b01)
-                + g22 * (4.5 - b02)) * CHWBT
-                + 6. * g1 * g22 * Yh * CWT
-                + 4. * g1g2 * Yh * (CHBT + CHWT);
-
-
-        //Entries with traces (2 summed indices)
-        for (a = 0; a < NG; a ++) {
-            for (b = 0; b < NG; b ++) {
-                //CHG and CHGT
-                f[c] += - 2. * g3 * (2. * (WC1(CuGR, a, b) * yuR[b][a] - WC1(CuGI, a, b) * yuI[b][a]))
-                        - 2. * g3 * (2. * (WC1(CdGR, a, b) * ydR[b][a] - WC1(CdGI, a, b) * ydI[b][a]));
-                f[c + 4] += - 2. * g3 * (2. * (WC1(CuGI, a, b) * yuR[b][a] + WC1(CuGR, a, b) * yuI[b][a]))
-                        - 2. * g3 * (2. * (WC1(CdGI, a, b) * ydR[b][a] + WC1(CdGR, a, b) * ydI[b][a]));
-
-                //CHW and CHWT
-                f[c + 2 ] += - g2 * NC * (2. * (WC1(CuWR, a, b) * yuR[b][a] - WC1(CuWI, a, b) * yuI[b][a]))
-                        - g2 * NC * (2. * (WC1(CdWR, a, b) * ydR[b][a] - WC1(CdWI, a, b) * ydI[b][a]))
-                        - g2 * (2. * (WC1(CeWR, a, b) * yeR[b][a] - WC1(CeWI, a, b) * yeI[b][a]));
-                f[c + 6 ] += - g2 * NC * (2. * (WC1(CuWI, a, b) * yuR[b][a] + WC1(CuWR, a, b) * yuI[b][a]))
-                        - g2 * NC * (2. * (WC1(CdWI, a, b) * ydR[b][a] + WC1(CdWR, a, b) * ydI[b][a]))
-                        - g2 * (2. * (WC1(CeWI, a, b) * yeR[b][a] + WC1(CeWR, a, b) * yeI[b][a]));
-
-                //CHB and CHBT
-                f[c + 1 ] += - 2. * g1 * NC * (Yu + Yq) * (2. * (WC1(CuBR, a, b) * yuR[b][a] - WC1(CuBI, a, b) * yuI[b][a]))
-                        - 2. * g1 * (Yl + Ye) * (2. * (WC1(CeBR, a, b) * yeR[b][a] - WC1(CeBI, a, b) * yeI[b][a]))
-                        - 2. * g1 * NC * (Yd + Yq) * (2. * (WC1(CdBR, a, b) * ydR[b][a] - WC1(CdBI, a, b) * ydI[b][a]));
-                f[c + 5 ] +=
-                        - 2. * g1 * NC * (Yu + Yq) *(2. * (WC1(CuBI, a, b) * yuR[b][a] + WC1(CuBR, a, b) * yuI[b][a]))
-                        - 2. * g1 * (Yl + Ye) *(2. * (WC1(CeBI, a, b) * yeR[b][a] + WC1(CeBR, a, b) * yeI[b][a]))
-                        - 2. * g1 * NC * (Yd + Yq) *(2. * (WC1(CdBI, a, b) * ydR[b][a] + WC1(CdBR, a, b) * ydI[b][a]));
-
-                //CHWB and CHWBT
-                f[c + 3 ] += g2 * NC * (2. * (WC1(CuBR, a, b) * yuR[b][a] - WC1(CuBI, a, b) * yuI[b][a]))
-                        - g2 * NC * (2. * (WC1(CdBR, a, b) * ydR[b][a] - WC1(CdBI, a, b) * ydI[b][a]))
-                        - g2 * (2. * (WC1(CeBR, a, b) * yeR[b][a] - WC1(CeBI, a, b) * yeI[b][a]))
-                        + 2. * g1 * (Yq + Yu) * NC * (2. * (WC1(CuWR, a, b) * yuR[b][a] - WC1(CuWI, a, b) * yuI[b][a]))
-                        - 2. * g1 * (Yq + Yd) * NC * (2. * (WC1(CdWR, a, b) * ydR[b][a] - WC1(CdWI, a, b) * ydI[b][a]))
-                        - 2. * g1 * (Ye + Yl) * (2. * (WC1(CeWR, a, b) * yeR[b][a] - WC1(CeWI, a, b) * yeI[b][a]));
-
-                f[c + 7 ] += g2 * NC * (2. * (WC1(CuBR, a, b) * yuI[b][a] + WC1(CuBI, a, b) * yuR[b][a]))
-                        - g2 * NC * (2. * (WC1(CdBR, a, b) * ydI[b][a] + WC1(CdBI, a, b) * ydR[b][a]))
-                        - g2 * (2. * (WC1(CeBR, a, b) * yeI[b][a] + WC1(CeBI, a, b) * yeR[b][a]))
-                        + 2. * g1 * (Yq + Yu) * NC * (2. * (WC1(CuWR, a, b) * yuI[b][a] + WC1(CuWI, a, b) * yuR[b][a]))
-                        - 2. * g1 * (Yq + Yd) * NC * (2. * (WC1(CdWR, a, b) * ydI[b][a] + WC1(CdWI, a, b) * ydR[b][a]))
-                        - 2. * g1 * (Ye + Yl) * (2. * (WC1(CeWR, a, b) * yeI[b][a] + WC1(CeWI, a, b) * yeR[b][a]));
-            }
-        }
-
-
-        for (i = 0; i < N4; i ++) {
-            f[c + i] *= loop_factor;
-        }
-        c += N4;
-    }
-
-    //----------------------RGE SMEFT class 5--------------------------
-    for (r = 0; r < NG; r ++) {
-        for (s = 0; s < NG; s ++) {
-            count = 0;
-            //CuH : Re and Im
-            f[c + count * DF] = lambda * (24. * WC1(CuHR, r, s)
-                    - 4. * yudagR[r][s] * CHBOX + 2. * yudagR[r][s] * CHD) //RGE 1
-                    + 2. * ((eta1 + eta2) * yudagR[r][s] + eta5 * yudagI[r][s])
-                    + yudyuyudR[r][s]*(CHD - 6. * CHBOX) + 3. * gammaH * WC1(CuHR, r, s)
-                    //RGE 2
-                    + yudagR[r][s]*(TEN_THIRDS * g22 * CHBOX
-                    + (- 1.5 * g22 + 6. * g12 * Yh2) * CHD)
-                    -(3. * (3. * Yq2 + 3. * Yu2 - 4. * YuYq) * g12
-                    + 6.75 * g22 + 6. * cF3 * g32) * WC1(CuHR, r, s)
-                    + 3. * (yudagR[r][s]*(8. * g32 * cF3 * CHG + 3. * g22 * CHW
-                    + 4. * (Yh2 + 2. * YuYq) * g12 * CHB - 2. * Yq * g1g2 * CHWB)
-                    - yudagI[r][s]*(8. * g32 * cF3 * CHGT + 3. * g22 * CHWT
-                    + 4. * (Yh2 + 2. * YuYq) * g12 * CHBT - 2. * Yq * g1g2 * CHWBT))
-                    - 6. * (4. * g12 * g1 * Yh2 * Yu + 4. * g12 * g1 * Yh2 * Yq
-                    - g22 * g1 * Yh) * WC1(CuBR, r, s)
-                    + 3. * (4. * g12 * g2 * YhYu + 4. * g12 * g2 * YhYq - 3. * g22 * g2) * WC1(CuWR, r, s)
-                    ; //RGE 3
-            count ++;
-            f[c + count * DF] = lambda * (24. * WC1(CuHI, r, s)
-                    - 4. * yudagI[r][s] * CHBOX + 2. * yudagI[r][s] * CHD) //RGE 1
-                    + 2. * ((eta1 + eta2) * yudagI[r][s] - eta5 * yudagR[r][s])
-                    + yudyuyudI[r][s]*(CHD - 6. * CHBOX) + 3. * gammaH * WC1(CuHI, r, s)
-                    //RGE 2
-                    + yudagI[r][s]*(TEN_THIRDS * g22 * CHBOX
-                    + (- 1.5 * g22 + 6. * g12 * Yh2) * CHD)
-                    -(3. * (3. * Yq2 + 3. * Yu2 - 4. * YuYq) * g12
-                    + 6.75 * g22 + 6. * cF3 * g32) * WC1(CuHI, r, s)
-                    + 3. * (yudagI[r][s]*(8. * g32 * cF3 * CHG + 3. * g22 * CHW
-                    + 4. * (Yh2 + 2. * YuYq) * g12 * CHB - 2. * Yq * g1g2 * CHWB)
-                    + yudagR[r][s]*(8. * g32 * cF3 * CHGT + 3. * g22 * CHWT
-                    + 4. * (Yh2 + 2. * YuYq) * g12 * CHBT - 2. * Yq * g1g2 * CHWBT))
-                    - 6. * (4. * g12 * g1 * Yh2 * Yu + 4. * g12 * g1 * Yh2 * Yq
-                    - g22 * g1 * Yh) * WC1(CuBI, r, s)
-                    + 3. * (4. * g12 * g2 * YhYu + 4. * g12 * g2 * YhYq
-                    - 3. * g22 * g2) * WC1(CuWI, r, s)
-                    ; //RGE 3
-            count ++;
-            //CdH : Re and Im
-            f[c + count * DF] = lambda * (24. * WC1(CdHR, r, s)
-                    - 4. * yddagR[r][s] * CHBOX + 2. * yddagR[r][s] * CHD)
-                    //RGE 1
-                    + 2. * ((eta1 + eta2) * yddagR[r][s] - eta5 * yddagI[r][s])
-                    + yddydyddR[r][s]*(CHD - 6. * CHBOX) + 3. * gammaH * WC1(CdHR, r, s)
-                    //RGE 2
-                    + yddagR[r][s]*(TEN_THIRDS * g22 * CHBOX + (- 1.5 * g22 + 6. * Yh2 * g12) * CHD)
-                    -(3. * (3. * Yq2 + 3. * Yd2 - 4. * YdYq) * g12
-                    + 6.75 * g22 + 6. * cF3 * g32) * WC1(CdHR, r, s)
-                    + 3. * (
-                    yddagR[r][s]*(8. * cF3 * g32 * CHG + 3. * g22 * CHW
-                    + 4. * (Yh2 + 2. * YdYq) * g12 * CHB + 2. * Yq * g1g2 * CHWB)
-                    - yddagI[r][s]*(8. * cF3 * g32 * CHGT + 3. * g22 * CHWT
-                    + 4. * (Yh2 + 2. * YdYq) * g12 * CHBT + 2. * Yq * g1g2 * CHWBT)
-                    )
-                    - 6. * (4. * g12 * g1 * Yh2 * Yd + 4. * g12 * g1 * Yh2 * Yq
-                    + g22 * g1 * Yh) * WC1(CdBR, r, s)
-                    - 3. * (4. * g12 * g2 * YhYd + 4. * g12 * g2 * YhYq
-                    + 3. * g22 * g2) * WC1(CdWR, r, s)
-                    ; //RGE 3
-            count ++;
-
-            f[c + count * DF] = lambda * (24. * WC1(CdHI, r, s)
-                    - 4. * yddagI[r][s] * CHBOX + 2. * yddagI[r][s] * CHD)
-                    //RGE 1
-                    + 2. * ((eta1 + eta2) * yddagI[r][s] + eta5 * yddagR[r][s])
-                    + yddydyddI[r][s]*(CHD - 6. * CHBOX) + 3. * gammaH * WC1(CdHI, r, s)
-                    //RGE 2
-                    + yddagI[r][s]*(TEN_THIRDS * g22 * CHBOX + (- 1.5 * g22 + 6. * Yh2 * g12) * CHD)
-                    -(3. * (3. * Yq2 + 3. * Yd2 - 4. * YdYq) * g12
-                    + 6.75 * g22 + 6. * cF3 * g32) * WC1(CdHI, r, s)
-                    + 3. * (
-                    yddagI[r][s]*(8. * cF3 * g32 * CHG + 3. * g22 * CHW
-                    + 4. * (Yh2 + 2. * YdYq) * g12 * CHB + 2. * Yq * g1g2 * CHWB)
-                    + yddagR[r][s]*(8. * cF3 * g32 * CHGT + 3. * g22 * CHWT
-                    + 4. * (Yh2 + 2. * YdYq) * g12 * CHBT + 2. * Yq * g1g2 * CHWBT)
-                    )
-                    - 6. * (4. * g12 * g1 * Yh2 * Yd + 4. * g12 * g1 * Yh2 * Yq
-                    + g22 * g1 * Yh) * WC1(CdBI, r, s)
-                    - 3. * (4. * g12 * g2 * YhYd + 4. * g12 * g2 * YhYq
-                    + 3. * g22 * g2) * WC1(CdWI, r, s)
-                    ; //RGE 3
-            count ++;
-            //CeH : Re and Im
-            f[c + count * DF] = lambda * (24. * WC1(CeHR, r, s)
-                    - 4. * yedagR[r][s] * CHBOX + 2. * yedagR[r][s] * CHD) //RGE 1
-                    + 2. * ((eta1 + eta2) * yedagR[r][s] - eta5 * yedagI[r][s])
-                    + yedyeyedR[r][s]*(CHD - 6. * CHBOX) + 3. * gammaH * WC1(CeHR, r, s)
-                    //RGE 2
-                    + yedagR[r][s]*(TEN_THIRDS * g22 * CHBOX + (- 1.5 * g22 + 6. * g12 * Yh2) * CHD)
-                    -(3. * (3. * Yl2 + 3. * Ye2 - 4. * YeYl) * g12
-                    + 6.75 * g22) * WC1(CeHR, r, s)
-                    + 3. * (yedagR[r][s]*(3. * g22 * CHW
-                    + 4. * (Yh2 + 2. * YeYl) * g12 * CHB
-                    + 2. * g1g2 * Yl * CHWB)
-                    - yedagI[r][s]*(3. * g22 * CHWT
-                    + 4. * (Yh2 + 2. * YeYl) * g12 * CHBT
-                    + 2. * g1g2 * Yl * CHWBT))
-                    - 6. * (4. * g12 * g1 * Yh2 * Ye + 4. * g12 * g1 * Yh2 * Yl
-                    + g22 * g1 * Yh) * WC1(CeBR, r, s)
-                    - 3. * (4. * g12 * g2 * YhYe + 4. * g12 * g2 * YhYl
-                    + 3. * g22 * g2) * WC1(CeWR, r, s);
-            //RGE 3
-            count ++;
-            f[c + count * DF] = lambda * (24. * WC1(CeHI, r, s)
-                    - 4. * yedagI[r][s] * CHBOX + 2. * yedagI[r][s] * CHD) //RGE 1
-                    + 2. * ((eta1 + eta2) * yedagI[r][s] + eta5 * yedagR[r][s])
-                    + yedyeyedI[r][s]*(CHD - 6. * CHBOX) + 3. * gammaH * WC1(CeHI, r, s)
-                    //RGE 2
-                    + yedagI[r][s]*(TEN_THIRDS * g22 * CHBOX + (- 1.5 * g22 + 6. * g12 * Yh2) * CHD)
-                    -(3. * (3. * Yl2 + 3. * Ye2 - 4. * YeYl) * g12
-                    + 6.75 * g22) * WC1(CeHI, r, s)
-                    + 3. * (yedagI[r][s]*(3. * g22 * CHW
-                    + 4. * (Yh2 + 2. * YeYl) * g12 * CHB
-                    + 2. * g1g2 * Yl * CHWB)
-                    + yedagR[r][s]*(3. * g22 * CHWT
-                    + 4. * (Yh2 + 2. * YeYl) * g12 * CHBT
-                    + 2. * g1g2 * Yl * CHWBT))
-                    - 6. * (4. * g12 * g1 * Yh2 * Ye + 4. * g12 * g1 * Yh2 * Yl
-                    + g22 * g1 * Yh) * WC1(CeBI, r, s)
-                    - 3. * (4. * g12 * g2 * YhYe + 4. * g12 * g2 * YhYl
-                    + 3. * g22 * g2) * WC1(CeWI, r, s)
-                    ;
-            //RGE 3
-            count ++;
-            //Entries with 1 summed index
-            for (t = 0; t < NG; t ++) {
-                count = 0;
-                //CuH : Re and Im
-                f[c + count * DF] += lambda * (- 4. * (WC2R(CHq1R, r, t) * yudagR[t][s]
-                        - WC2I(CHq1I, r, t) * yudagI[t][s])
-                        + 12. * (WC2R(CHq3R, r, t) * yudagR[t][s] - WC2I(CHq3I, r, t) * yudagI[t][s])
-                        + 4. * (yudagR[r][t] * WC2R(CHuR, t, s) - yudagI[r][t] * WC2I(CHuI, t, s))
-                        - 4. * (yddagR[r][t] * WC1(CHudR, s, t) + yddagI[r][t] * WC1(CHudI, s, t))) //RGE1
-                        - 2. * (WC2R(CHq1R, r, t) * yudyuyudR[t][s] - WC2I(CHq1I, r, t) * yudyuyudI[t][s])
-                        + 6. * (WC2R(CHq3R, r, t) * yddydyudR[t][s] - WC2I(CHq3I, r, t) * yddydyudI[t][s])
-                        + 2. * (yudyuyudR[r][t] * WC2R(CHuR, t, s) - yudyuyudI[r][t] * WC2I(CHuI, t, s))
-                        - 2. * (yddydyddR[r][t] * WC1(CHudR, s, t) + yddydyddI[r][t] * WC1(CHudI, s, t))
-                        + 4. * (WC1(CuHR, r, t) * guR[t][s] - WC1(CuHI, r, t) * guI[t][s])
-                        + 5. * (yudyuR[r][t] * WC1(CuHR, t, s) - yudyuI[r][t] * WC1(CuHI, t, s))
-                        -(WC1(CdHR, r, t) * ydyudR[t][s] - WC1(CdHI, r, t) * ydyudI[t][s])
-                        - 2. * (yddydR[r][t] * WC1(CuHR, t, s) - yddydI[r][t] * WC1(CuHI, t, s))
-                        + (gqR[r][t] * WC1(CuHR, t, s) - gqI[r][t] * WC1(CuHI, t, s))
-                        +(WC1(CuHR, r, t) * guR[t][s] - WC1(CuHI, r, t) * guI[t][s])
-                        //RGE 2
-                        - 12. * g2 * (yddydR[r][t] * WC1(CuWR, t, s) - yddydI[r][t] * WC1(CuWI, t, s))
-                        - 6. * g2 * (WC1(CdWR, r, t) * ydyudR[t][s] - WC1(CdWI, r, t) * ydyudI[t][s])
-                        - 3. * ((4. * g3 * cF3 * WC1(CuGR, r, t) + g2 * WC1(CuWR, r, t)
-                        +(3. * Yu + Yd) * g1 * WC1(CuBR, r, t)) * guR[t][s]
-                        -(4. * g3 * cF3 * WC1(CuGI, r, t) + g2 * WC1(CuWI, r, t)
-                        +(3. * Yu + Yd) * g1 * WC1(CuBI, r, t)) * guI[t][s])
-                        - 3. * (yudyuR[r][t]*(4. * cF3 * g3 * WC1(CuGR, t, s)
-                        - g2 * WC1(CuWR, t, s) + 2. * (Yq + Yu) * g1 * WC1(CuBR, t, s))
-                        - yudyuI[r][t]*(4. * cF3 * g3 * WC1(CuGI, t, s)
-                        - g2 * WC1(CuWI, t, s) + 2. * (Yq + Yu) * g1 * WC1(CuBI, t, s)))
-                        -(3. * g22 - 12. * g12 * YhYq)*(
-                        yudagR[r][t] * WC2R(CHuR, t, s) - yudagI[r][t] * WC2I(CHuI, t, s))
-                        + 3. * g22 * (yddagR[r][t] * WC1(CHudR, s, t)
-                        + yddagI[r][t] * WC1(CHudI, s, t))
-                        + 12. * g12 * YhYu * (WC2R(CHq1R, r, t) * yudagR[t][s]
-                        - WC2I(CHq1I, r, t) * yudagI[t][s])
-                        - 12. * g12 * YhYu * (WC2R(CHq3R, r, t) * yudagR[t][s]
-                        - WC2I(CHq3I, r, t) * yudagI[t][s])
-                        + FOUR_THIRDS * g22 * yudagR[r][s]*(
-                        WC2R(CHl3R, t, t) + NC * WC2R(CHq3R, t, t))
-                        ; //RGE 3
-
-
-
-                count ++;
-                f[c + count * DF] += lambda * (- 4. * (WC2R(CHq1R, r, t) * yudagI[t][s]
-                        + WC2I(CHq1I, r, t) * yudagR[t][s])
-                        + 12. * (WC2R(CHq3R, r, t) * yudagI[t][s] + WC2I(CHq3I, r, t) * yudagR[t][s])
-                        + 4. * (yudagI[r][t] * WC2R(CHuR, t, s) + yudagR[r][t] * WC2I(CHuI, t, s))
-                        - 4. * (yddagI[r][t] * WC1(CHudR, s, t) - yddagR[r][t] * WC1(CHudI, s, t))) //RGE1
-                        - 2. * (WC2R(CHq1R, r, t) * yudyuyudI[t][s] + WC2I(CHq1I, r, t) * yudyuyudR[t][s])
-                        + 6. * (WC2R(CHq3R, r, t) * yddydyudI[t][s]+(WC2I(CHq3I, r, t) * yddydyudR[t][s]))
-                        + 2. * (yudyuyudI[r][t] * WC2R(CHuR, t, s) + yudyuyudR[r][t] * WC2I(CHuI, t, s))
-                        - 2. * (yddydyddI[r][t] * WC1(CHudR, s, t) - yddydyddR[r][t] * WC1(CHudI, s, t))
-                        + 4. * (WC1(CuHR, r, t) * guI[t][s] + WC1(CuHI, r, t) * guR[t][s])
-                        + 5. * (yudyuI[r][t] * WC1(CuHR, t, s) + yudyuR[r][t] * WC1(CuHI, t, s))
-                        -(WC1(CdHR, r, t) * ydyudI[t][s] + WC1(CdHI, r, t) * ydyudR[t][s])
-                        - 2. * (yddydI[r][t] * WC1(CuHR, t, s) + yddydR[r][t] * WC1(CuHI, t, s))
-                        + (gqI[r][t] * WC1(CuHR, t, s) + gqR[r][t] * WC1(CuHI, t, s))
-                        +(WC1(CuHR, r, t) * guI[t][s] + WC1(CuHI, r, t) * guR[t][s])
-                        //RGE 2
-                        - 12. * g2 * (yddydI[r][t] * WC1(CuWR, t, s) + yddydR[r][t] * WC1(CuWI, t, s))
-                        - 6. * g2 * (WC1(CdWR, r, t) * ydyudI[t][s] + WC1(CdWI, r, t) * ydyudR[t][s])
-                        - 3. * ((4. * g3 * cF3 * WC1(CuGR, r, t) + g2 * WC1(CuWR, r, t)
-                        +(3. * Yu + Yd) * g1 * WC1(CuBR, r, t)) * guI[t][s]
-                        +(4. * g3 * cF3 * WC1(CuGI, r, t) + g2 * WC1(CuWI, r, t)
-                        +(3. * Yu + Yd) * g1 * WC1(CuBI, r, t)) * guR[t][s])
-                        - 3. * (yudyuI[r][t]*(4. * cF3 * g3 * WC1(CuGR, t, s)
-                        - g2 * WC1(CuWR, t, s) + 2. * (Yq + Yu) * g1 * WC1(CuBR, t, s))
-                        + yudyuR[r][t]*(4. * cF3 * g3 * WC1(CuGI, t, s)
-                        - g2 * WC1(CuWI, t, s) + 2. * (Yq + Yu) * g1 * WC1(CuBI, t, s)))
-                        -(3. * g22 - 12. * g12 * YhYq)*(
-                        yudagI[r][t] * WC2R(CHuR, t, s) + yudagR[r][t] * WC2I(CHuI, t, s))
-                        + 3. * g22 * (yddagI[r][t] * WC1(CHudR, s, t)
-                        - yddagR[r][t] * WC1(CHudI, s, t))
-                        + 12. * g12 * YhYu * (WC2R(CHq1R, r, t) * yudagI[t][s]
-                        + WC2I(CHq1I, r, t) * yudagR[t][s])
-                        - 12. * g12 * YhYu * (WC2R(CHq3R, r, t) * yudagI[t][s]
-                        + WC2I(CHq3I, r, t) * yudagR[t][s])
-                        + FOUR_THIRDS * g22 * yudagI[r][s]*(
-                        WC2R(CHl3R, t, t) + NC * WC2R(CHq3R, t, t))
-                        ; //RGE 3
-                count ++;
-
-                //CdH : Re and Im
-                f[c + count * DF] += lambda * (
-                        + 4. * (WC2R(CHq1R, r, t) * yddagR[t][s] - WC2I(CHq1I, r, t) * yddagI[t][s])
-                        + 12. * (WC2R(CHq3R, r, t) * yddagR[t][s] - WC2I(CHq3I, r, t) * yddagI[t][s])
-                        - 4. * (yddagR[r][t] * WC2R(CHdR, t, s) - yddagI[r][t] * WC2I(CHdI, t, s))
-                        - 4. * (yudagR[r][t] * WC1(CHudR, t, s) - yudagI[r][t] * WC1(CHudI, t, s)))
-                        //RGE 1
-                        + 2. * (WC2R(CHq1R, r, t) * yddydyddR[t][s] - WC2I(CHq1I, r, t) * yddydyddI[t][s])
-                        + 6. * (WC2R(CHq3R, r, t) * yudyuyddR[t][s] - WC2I(CHq3I, r, t) * yudyuyddI[t][s])
-                        - 2. * (yddydyddR[r][t] * WC2R(CHdR, t, s) - yddydyddI[r][t] * WC2I(CHdI, t, s))
-                        - 2. * (yudyuyudR[r][t] * WC1(CHudR, t, s) - yudyuyudI[r][t] * WC1(CHudI, t, s))
-                        + 4. * (WC1(CdHR, r, t) * gdR[t][s] - WC1(CdHI, r, t) * gdI[t][s])
-                        + 5. * (yddydR[r][t] * WC1(CdHR, t, s) - yddydI[r][t] * WC1(CdHI, t, s))
-                        -(WC1(CuHR, r, t) * yuyddR[t][s] - WC1(CuHI, r, t) * yuyddI[t][s])
-                        - 2. * (yudyuR[r][t] * WC1(CdHR, t, s) - yudyuI[r][t] * WC1(CdHI, t, s))
-                        +(gqR[r][t] * WC1(CdHR, t, s) - gqI[r][t] * WC1(CdHI, t, s))
-                        +(WC1(CdHR, r, t) * gdR[t][s] - WC1(CdHI, r, t) * gdI[t][s])
-                        //RGE 2
-                        - 12. * g2 * (yudyuR[r][t] * WC1(CdWR, t, s) - yudyuI[r][t] * WC1(CdWI, t, s))
-                        - 6. * g2 * (WC1(CuWR, r, t) * yuyddR[t][s] - WC1(CuWI, r, t) * yuyddI[t][s])
-                        - 3. * (
-                        (4. * cF3 * g3 * WC1(CdGR, r, t)
-                        + g2 * WC1(CdWR, r, t)+(3. * Yd + Yu) * g1 * WC1(CdBR, r, t)) * gdR[t][s]
-                        -(4. * cF3 * g3 * WC1(CdGI, r, t)
-                        + g2 * WC1(CdWI, r, t)+(3. * Yd + Yu) * g1 * WC1(CdBI, r, t)) * gdI[t][s]
-                        )
-                        - 3. * (
-                        yddydR[r][t]*(4. * cF3 * g3 * WC1(CdGR, t, s)
-                        - g2 * WC1(CdWR, t, s) + 2. * (Yq + Yd) * g1 * WC1(CdBR, t, s))
-                        - yddydI[r][t]*(4. * cF3 * g3 * WC1(CdGI, t, s)
-                        - g2 * WC1(CdWI, t, s) + 2. * (Yq + Yd) * g1 * WC1(CdBI, t, s))
-                        )
-                        +(3. * g22 + 12. * g12 * YhYq)*
-                        (yddagR[r][t] * WC2R(CHdR, t, s) - yddagI[r][t] * WC2I(CHdI, t, s))
-                        + 3. * g22 * (yudagR[r][t] * WC1(CHudR, t, s)
-                        - yudagI[r][t] * WC1(CHudI, t, s))
-                        + 12. * g12 * YhYd * (WC2R(CHq1R, r, t) * yddagR[t][s]
-                        - WC2I(CHq1I, r, t) * yddagI[t][s])
-                        + 12. * g12 * YhYd * (WC2R(CHq3R, r, t) * yddagR[t][s]
-                        - WC2I(CHq3I, r, t) * yddagI[t][s])
-                        + FOUR_THIRDS * g22 * yddagR[r][s]*
-                        (WC2R(CHl3R, t, t) + NC * WC2R(CHq3R, t, t))
-                        ; //RGE 3
-
-
-                count ++;
-                f[c + count * DF] += lambda * (
-                        + 4. * (WC2R(CHq1R, r, t) * yddagI[t][s] + WC2I(CHq1I, r, t) * yddagR[t][s])
-                        + 12. * (WC2R(CHq3R, r, t) * yddagI[t][s] + WC2I(CHq3I, r, t) * yddagR[t][s])
-                        - 4. * (yddagI[r][t] * WC2R(CHdR, t, s) + yddagR[r][t] * WC2I(CHdI, t, s))
-                        - 4. * (yudagI[r][t] * WC1(CHudR, t, s) + yudagR[r][t] * WC1(CHudI, t, s)))
-                        //RGE 1
-                        + 2. * (WC2R(CHq1R, r, t) * yddydyddI[t][s] + WC2I(CHq1I, r, t) * yddydyddR[t][s])
-                        + 6. * (WC2R(CHq3R, r, t) * yudyuyddI[t][s] + WC2I(CHq3I, r, t) * yudyuyddR[t][s])
-                        - 2. * (yddydyddI[r][t] * WC2R(CHdR, t, s) + yddydyddR[r][t] * WC2I(CHdI, t, s))
-                        - 2. * (yudyuyudI[r][t] * WC1(CHudR, t, s) + yudyuyudR[r][t] * WC1(CHudI, t, s))
-                        + 4. * (WC1(CdHR, r, t) * gdI[t][s] + WC1(CdHI, r, t) * gdR[t][s])
-                        + 5. * (yddydI[r][t] * WC1(CdHR, t, s) + yddydR[r][t] * WC1(CdHI, t, s))
-                        -(WC1(CuHR, r, t) * yuyddI[t][s] + WC1(CuHI, r, t) * yuyddR[t][s])
-                        - 2. * (yudyuI[r][t] * WC1(CdHR, t, s) + yudyuR[r][t] * WC1(CdHI, t, s))
-                        +(gqI[r][t] * WC1(CdHR, t, s) + gqR[r][t] * WC1(CdHI, t, s))
-                        +(WC1(CdHR, r, t) * gdI[t][s] + WC1(CdHI, r, t) * gdR[t][s])
-                        //RGE 2
-                        - 12. * g2 * (yudyuI[r][t] * WC1(CdWR, t, s) + yudyuR[r][t] * WC1(CdWI, t, s))
-                        - 6. * g2 * (WC1(CuWR, r, t) * yuyddI[t][s] + WC1(CuWI, r, t) * yuyddR[t][s])
-                        - 3. * (
-                        (4. * cF3 * g3 * WC1(CdGR, r, t)
-                        + g2 * WC1(CdWR, r, t)+(3. * Yd + Yu) * g1 * WC1(CdBR, r, t)) * gdI[t][s]
-                        +(4. * cF3 * g3 * WC1(CdGI, r, t)
-                        + g2 * WC1(CdWI, r, t)+(3. * Yd + Yu) * g1 * WC1(CdBI, r, t)) * gdR[t][s]
-                        )
-                        - 3. * (
-                        yddydI[r][t]*(4. * cF3 * g3 * WC1(CdGR, t, s)
-                        - g2 * WC1(CdWR, t, s) + 2. * (Yq + Yd) * g1 * WC1(CdBR, t, s))
-                        + yddydR[r][t]*(4. * cF3 * g3 * WC1(CdGI, t, s)
-                        - g2 * WC1(CdWI, t, s) + 2. * (Yq + Yd) * g1 * WC1(CdBI, t, s))
-                        )
-                        +(3. * g22 + 12. * g12 * YhYq)*
-                        (yddagI[r][t] * WC2R(CHdR, t, s) + yddagR[r][t] * WC2I(CHdI, t, s))
-                        + 3. * g22 * (yudagI[r][t] * WC1(CHudR, t, s)
-                        + yudagR[r][t] * WC1(CHudI, t, s))
-                        + 12. * g12 * YhYd * (WC2R(CHq1R, r, t) * yddagI[t][s]
-                        + WC2I(CHq1I, r, t) * yddagR[t][s])
-                        + 12. * g12 * YhYd * (WC2R(CHq3R, r, t) * yddagI[t][s]
-                        + WC2I(CHq3I, r, t) * yddagR[t][s])
-                        + FOUR_THIRDS * g22 * yddagI[r][s]*
-                        (WC2R(CHl3R, t, t) + NC * WC2R(CHq3R, t, t))
-                        ; //RGE 3
-
-                count ++;
-                //CeH : Re and Im 
-                f[c + count * DF] += lambda * (4. * (WC2R(CHl1R, r, t) * yedagR[t][s] - WC2I(CHl1I, r, t) * yedagI[t][s])
-                        + 12. * (WC2R(CHl3R, r, t) * yedagR[t][s] - WC2I(CHl3I, r, t) * yedagI[t][s])
-                        - 4. * (yedagR[r][t] * WC2R(CHeR, t, s) - yedagI[r][t] * WC2I(CHeI, t, s))) //RGE1
-                        + 2. * (WC2R(CHl1R, r, t) * yedyeyedR[t][s] - WC2I(CHl1I, r, t) * yedyeyedI[t][s])
-                        - 2. * (yedyeyedR[r][t] * WC2R(CHeR, t, s) - yedyeyedI[r][t] * WC2I(CHeI, t, s))
-                        + 5. * (yedyeR[r][t] * WC1(CeHR, t, s) - yedyeI[r][t] * WC1(CeHI, t, s))
-                        + 4. * (WC1(CeHR, r, t) * geR[t][s] - WC1(CeHI, r, t) * geI[t][s])
-                        +(glR[r][t] * WC1(CeHR, t, s) - glI[r][t] * WC1(CeHI, t, s))
-                        +(WC1(CeHR, r, t) * geR[t][s] - WC1(CeHI, r, t) * geI[t][s])
-                        //RGE 2
-                        - 3. * ((3. * g1 * Ye * WC1(CeBR, r, t) + g2 * WC1(CeWR, r, t)) * geR[t][s]
-                        -(3. * g1 * Ye * WC1(CeBI, r, t) + g2 * WC1(CeWI, r, t)) * geI[t][s])
-                        - 3. * (yedyeR[r][t]*(2. * g1 * (Yl + Ye) * WC1(CeBR, t, s) - g2 * WC1(CeWR, t, s))
-                        - yedyeI[r][t]*(2. * g1 * (Yl + Ye) * WC1(CeBI, t, s) - g2 * WC1(CeWI, t, s)))
-                        +(3. * g22 + 12. * g12 * YhYl)*
-                        (yedagR[r][t] * WC2R(CHeR, t, s) - yedagI[r][t] * WC2I(CHeI, t, s))
-                        + 12. * g12 * YhYe * (WC2R(CHl1R, r, t) * yedagR[t][s]
-                        - WC2I(CHl1I, r, t) * yedagI[t][s])
-                        + 12. * g12 * YhYe * (WC2R(CHl3R, r, t) * yedagR[t][s]
-                        - WC2I(CHl3I, r, t) * yedagI[t][s])
-                        + FOUR_THIRDS * g22 * yedagR[r][s]*
-                        (WC2R(CHl3R, t, t) + NC * WC2R(CHq3R, t, t))
-                        ; //RGE 3
-
-                count ++;
-                f[c + count * DF] += lambda * (4. * (WC2R(CHl1R, r, t) * yedagI[t][s] + WC2I(CHl1I, r, t) * yedagR[t][s])
-                        + 12. * (WC2R(CHl3R, r, t) * yedagI[t][s] + WC2I(CHl3I, r, t) * yedagR[t][s])
-                        - 4. * (yedagI[r][t] * WC2R(CHeR, t, s) + yedagR[r][t] * WC2I(CHeI, t, s))) //RGE1
-                        + 2. * (WC2R(CHl1R, r, t) * yedyeyedI[t][s] + WC2I(CHl1I, r, t) * yedyeyedR[t][s])
-                        - 2. * (yedyeyedI[r][t] * WC2R(CHeR, t, s) + yedyeyedR[r][t] * WC2I(CHeI, t, s))
-                        + 5. * (yedyeI[r][t] * WC1(CeHR, t, s) + yedyeR[r][t] * WC1(CeHI, t, s))
-                        + 4. * (WC1(CeHR, r, t) * geI[t][s] + WC1(CeHI, r, t) * geR[t][s])
-                        +(glI[r][t] * WC1(CeHR, t, s) + glR[r][t] * WC1(CeHI, t, s))
-                        +(WC1(CeHR, r, t) * geI[t][s] + WC1(CeHI, r, t) * geR[t][s])
-                        //RGE 2
-                        - 3. * ((3. * g1 * Ye * WC1(CeBR, r, t) + g2 * WC1(CeWR, r, t)) * geI[t][s]
-                        +(3. * g1 * Ye * WC1(CeBI, r, t) + g2 * WC1(CeWI, r, t)) * geR[t][s])
-                        - 3. * (yedyeI[r][t]*(2. * g1 * (Yl + Ye) * WC1(CeBR, t, s) - g2 * WC1(CeWR, t, s))
-                        + yedyeR[r][t]*(2. * g1 * (Yl + Ye) * WC1(CeBI, t, s) - g2 * WC1(CeWI, t, s)))
-                        +(3. * g22 + 12. * g12 * YhYl)*
-                        (yedagI[r][t] * WC2R(CHeR, t, s) + yedagR[r][t] * WC2I(CHeI, t, s))
-                        + 12. * g12 * YhYe * (WC2R(CHl1R, r, t) * yedagI[t][s]
-                        + WC2I(CHl1I, r, t) * yedagR[t][s])
-                        + 12. * g12 * YhYe * (WC2R(CHl3R, r, t) * yedagI[t][s]
-                        + WC2I(CHl3I, r, t) * yedagR[t][s])
-                        + FOUR_THIRDS * g22 * yedagI[r][s]*
-                        (WC2R(CHl3R, t, t) + NC * WC2R(CHq3R, t, t))
-                        ; //RGE 3
-
-
-
-                count ++;
-
-                //entries with 2 summed indices 
-                for (p = 0; p < NG; p ++) {
-                    count = 0;
-                    //CuH : Re and Im 
-                    f[c + count * DF] += lambda * (- 8. * (WC7R(Cqu1R, r, p, t, s) * yudagR[p][t] - WC7I(Cqu1I, r, p, t, s) * yudagI[p][t])
-                            - 8. * cF3 * (WC7R(Cqu8R, r, p, t, s) * yudagR[p][t] - WC7I(Cqu8I, r, p, t, s) * yudagI[p][t])
-                            - 4. * (WC5(Clequ1R, p, t, r, s) * yeR[t][p] - WC5(Clequ1I, p, t, r, s) * yeI[t][p])
-                            + 4. * NC * (WC5(Cquqd1R, r, s, p, t) * ydR[t][p] - WC5(Cquqd1I, r, s, p, t) * ydI[t][p])
-                            + 2. * (WC5(Cquqd1R, p, s, r, t) * ydR[t][p] - WC5(Cquqd1I, p, s, r, t) * ydI[t][p])
-                            + 2. * cF3 * (WC5(Cquqd8R, p, s, r, t) * ydR[t][p] - WC5(Cquqd8I, p, s, r, t) * ydI[t][p])
-                            ) //RGE 1
-                            + 8. * ((WC7R(Cqu1R, r, p, t, s) + cF3 * WC7R(Cqu8R, r, p, t, s)) * yudyuyudR[p][t]
-                            -(WC7I(Cqu1I, r, p, t, s) + cF3 * WC7I(Cqu8I, r, p, t, s)) * yudyuyudI[p][t])
-                            - 2. * ((2. * NC * WC5(Cquqd1R, r, s, t, p) + WC5(Cquqd1R, t, s, r, p)
-                            + cF3 * WC5(Cquqd8R, t, s, r, p)) * ydyddydR[p][t]
-                            -(2. * NC * WC5(Cquqd1I, r, s, t, p) + WC5(Cquqd1I, t, s, r, p)
-                            + cF3 * WC5(Cquqd8I, t, s, r, p)) * ydyddydI[p][t])
-                            + 4. * (WC5(Clequ1R, t, p, r, s) * yeyedyeR[p][t] - WC5(Clequ1I, t, p, r, s) * yeyedyeI[p][t])
-                            - 2. * ((yddagR[r][t] * WC1(CdHR, p, t) + yddagI[r][t] * WC1(CdHI, p, t)) * yudagR[p][s]
-                            -(yddagI[r][t] * WC1(CdHR, p, t) - yddagR[r][t] * WC1(CdHI, p, t)) * yudagI[p][s]);
-                    ; //RGE 2
-                    count ++;
-                    f[c + count * DF] += lambda * (- 8. * (WC7R(Cqu1R, r, p, t, s) * yudagI[p][t] + WC7I(Cqu1I, r, p, t, s) * yudagR[p][t])
-                            - 8. * cF3 * (WC7R(Cqu8R, r, p, t, s) * yudagI[p][t] + WC7I(Cqu8I, r, p, t, s) * yudagR[p][t])
-                            - 4. * (WC5(Clequ1R, p, t, r, s) * yeI[t][p] + WC5(Clequ1I, p, t, r, s) * yeR[t][p])
-                            + 4. * NC * (WC5(Cquqd1R, r, s, p, t) * ydI[t][p] + WC5(Cquqd1I, r, s, p, t) * ydR[t][p])
-                            + 2. * (WC5(Cquqd1R, p, s, r, t) * ydI[t][p] + WC5(Cquqd1I, p, s, r, t) * ydR[t][p])
-                            + 2. * cF3 * (WC5(Cquqd8R, p, s, r, t) * ydI[t][p] + WC5(Cquqd8I, p, s, r, t) * ydR[t][p])
-                            ) //RGE 1
-                            + 8. * ((WC7R(Cqu1R, r, p, t, s) + cF3 * WC7R(Cqu8R, r, p, t, s)) * yudyuyudI[p][t]
-                            +(WC7I(Cqu1I, r, p, t, s) + cF3 * WC7I(Cqu8I, r, p, t, s)) * yudyuyudR[p][t])
-                            - 2. * ((2. * NC * WC5(Cquqd1R, r, s, t, p) + WC5(Cquqd1R, t, s, r, p)
-                            + cF3 * WC5(Cquqd8R, t, s, r, p)) * ydyddydI[p][t]
-                            +(2. * NC * WC5(Cquqd1I, r, s, t, p) + WC5(Cquqd1I, t, s, r, p)
-                            + cF3 * WC5(Cquqd8I, t, s, r, p)) * ydyddydR[p][t])
-                            + 4. * (WC5(Clequ1R, t, p, r, s) * yeyedyeI[p][t] + WC5(Clequ1I, t, p, r, s) * yeyedyeR[p][t])
-                            - 2. * ((yddagR[r][t] * WC1(CdHR, p, t) + yddagI[r][t] * WC1(CdHI, p, t)) * yudagI[p][s]
-                            +(yddagI[r][t] * WC1(CdHR, p, t) - yddagR[r][t] * WC1(CdHI, p, t)) * yudagR[p][s]);
-                    ; //RGE 2
-                    count ++;
-
-                    //CdH : Re and Im
-                    f[c + count * DF] += lambda * (
-                            - 8. * (WC7R(Cqd1R, r, p, t, s) * yddagR[p][t] - WC7I(Cqd1I, r, p, t, s) * yddagI[p][t])
-                            - 8. * cF3 * (WC7R(Cqd8R, r, p, t, s) * yddagR[p][t] - WC7I(Cqd8I, r, p, t, s) * yddagI[p][t])
-                            + 4. * (WC5(CledqR, p, t, s, r) * yedagR[p][t] + WC5(CledqI, p, t, s, r) * yedagI[p][t])
-                            + 4. * NC * (WC5(Cquqd1R, p, t, r, s) * yuR[t][p] - WC5(Cquqd1I, p, t, r, s) * yuI[t][p])
-                            + 2. * (WC5(Cquqd1R, r, t, p, s) * yuR[t][p] - WC5(Cquqd1I, r, t, p, s) * yuI[t][p])
-                            + 2. * cF3 * (WC5(Cquqd8R, r, t, p, s) * yuR[t][p] - WC5(Cquqd8I, r, t, p, s) * yuI[t][p])
-                            ) //RGE 1
-                            + 8. * ((WC7R(Cqd1R, r, p, t, s) + cF3 * WC7R(Cqd8R, r, p, t, s)) * yddydyddR[p][t]
-                            -(WC7I(Cqd1I, r, p, t, s) + cF3 * WC7I(Cqd8I, r, p, t, s)) * yddydyddI[p][t])
-                            - 4. * (WC5(CledqR, p, t, s, r) * yedyeyedR[p][t]
-                            + WC5(CledqI, p, t, s, r) * yedyeyedI[p][t])
-                            - 2. * (
-                            (2. * NC * WC5(Cquqd1R, t, p, r, s) + WC5(Cquqd1R, r, p, t, s)
-                            + cF3 * WC5(Cquqd8R, r, p, t, s)) * yuyudyuR[p][t]
-                            -(2. * NC * WC5(Cquqd1I, t, p, r, s) + WC5(Cquqd1I, r, p, t, s)
-                            + cF3 * WC5(Cquqd8I, r, p, t, s)) * yuyudyuI[p][t]
-                            )
-                            - 2. * ((yudagR[r][t] * WC1(CuHR, p, t) + yudagI[r][t] * WC1(CuHI, p, t)) * yddagR[p][s]
-                            -(yudagI[r][t] * WC1(CuHR, p, t) - yudagR[r][t] * WC1(CuHI, p, t)) * yddagI[p][s])
-                            ; //RGE 2
-                    count ++;
-
-                    f[c + count * DF] += lambda * (
-                            - 8. * (WC7R(Cqd1R, r, p, t, s) * yddagI[p][t] + WC7I(Cqd1I, r, p, t, s) * yddagR[p][t])
-                            - 8. * cF3 * (WC7R(Cqd8R, r, p, t, s) * yddagI[p][t] + WC7I(Cqd8I, r, p, t, s) * yddagR[p][t])
-                            + 4. * (WC5(CledqR, p, t, s, r) * yedagI[p][t] - WC5(CledqI, p, t, s, r) * yedagR[p][t])
-                            + 4. * NC * (WC5(Cquqd1R, p, t, r, s) * yuI[t][p] + WC5(Cquqd1I, p, t, r, s) * yuR[t][p])
-                            + 2. * (WC5(Cquqd1R, r, t, p, s) * yuI[t][p] + WC5(Cquqd1I, r, t, p, s) * yuR[t][p])
-                            + 2. * cF3 * (WC5(Cquqd8R, r, t, p, s) * yuI[t][p] + WC5(Cquqd8I, r, t, p, s) * yuR[t][p])
-                            ) //RGE 1
-                            + 8. * ((WC7R(Cqd1R, r, p, t, s) + cF3 * WC7R(Cqd8R, r, p, t, s)) * yddydyddI[p][t]
-                            +(WC7I(Cqd1I, r, p, t, s) + cF3 * WC7I(Cqd8I, r, p, t, s)) * yddydyddR[p][t])
-                            - 4. * (WC5(CledqR, p, t, s, r) * yedyeyedI[p][t]
-                            - WC5(CledqI, p, t, s, r) * yedyeyedR[p][t])
-                            - 2. * (
-                            (2. * NC * WC5(Cquqd1R, t, p, r, s) + WC5(Cquqd1R, r, p, t, s)
-                            + cF3 * WC5(Cquqd8R, r, p, t, s)) * yuyudyuI[p][t]
-                            +(2. * NC * WC5(Cquqd1I, t, p, r, s) + WC5(Cquqd1I, r, p, t, s)
-                            + cF3 * WC5(Cquqd8I, r, p, t, s)) * yuyudyuR[p][t]
-                            )
-                            - 2. * ((yudagR[r][t] * WC1(CuHR, p, t) + yudagI[r][t] * WC1(CuHI, p, t)) * yddagI[p][s]
-                            +(yudagI[r][t] * WC1(CuHR, p, t) - yudagR[r][t] * WC1(CuHI, p, t)) * yddagR[p][s])
-                            ; //RGE 2
-                    count ++;
-
-
-
-
-                    //CeH : Re and Im
-                    f[c + count * DF] += lambda * (- 8. * (WC7R(CleR, r, p, t, s) * yedagR[p][t] -
-                            WC7I(CleI, r, p, t, s) * yedagI[p][t])
-                            + 4. * NC * (WC5(CledqR, r, s, p, t) * yddagR[t][p] - WC5(CledqI, r, s, p, t) * yddagI[t][p])
-                            - 4. * NC * (WC5(Clequ1R, r, s, p, t) * yuR[t][p] - WC5(Clequ1I, r, s, p, t) * yuI[t][p])
-                            ) //RGE 1
-                            + 8. * (WC7R(CleR, r, p, t, s) * yedyeyedR[p][t] - WC7I(CleI, r, p, t, s) * yedyeyedI[p][t])
-                            - 4. * NC * (WC5(CledqR, r, s, p, t) * yddydyddR[t][p] - WC5(CledqI, r, s, p, t) * yddydyddI[t][p])
-                            + 4. * NC * (WC5(Clequ1R, r, s, t, p) * yuyudyuR[p][t] - WC5(Clequ1I, r, s, t, p) * yuyudyuI[p][t])
-                            ; //RGE 2
-
-                    count ++;
-                    f[c + count * DF] += lambda * (- 8. * (WC7R(CleR, r, p, t, s) * yedagI[p][t] +
-                            WC7I(CleI, r, p, t, s) * yedagR[p][t])
-                            + 4. * NC * (WC5(CledqR, r, s, p, t) * yddagI[t][p] + WC5(CledqI, r, s, p, t) * yddagR[t][p])
-                            - 4. * NC * (WC5(Clequ1R, r, s, p, t) * yuI[t][p] + WC5(Clequ1I, r, s, p, t) * yuR[t][p])
-                            ) //RGE 1
-                            + 8. * (WC7R(CleR, r, p, t, s) * yedyeyedI[p][t] + WC7I(CleI, r, p, t, s) * yedyeyedR[p][t])
-                            - 4. * NC * (WC5(CledqR, r, s, p, t) * yddydyddI[t][p] + WC5(CledqI, r, s, p, t) * yddydyddR[t][p])
-                            + 4. * NC * (WC5(Clequ1R, r, s, t, p) * yuyudyuI[p][t] + WC5(Clequ1I, r, s, t, p) * yuyudyuR[p][t])
-                            ; //RGE 2
-                    count ++;
-
-                }
-
-
-            }
-
-
-            for (l = 0; l < 2 * N5; l ++) {
-                f[c + l * DF] *= loop_factor;
-            }
-            c ++;
-        }
-    }
-    c += (N5 * 2 - 1) * DF;
-
-
-
-    //----------------------RGE SMEFT class 6--------------------------
-    for (i = 0; i < NG; i ++) {
-        for (j = 0; j < NG; j ++) {
-            //Entries without  matrix products 
-            l = 0;
-            //CeW : Re and Im;
-            f[c + l * DF] = ((3. * cF2 - b02) * g22 +
-                    (- 3. * Ye2 + 8. * YeYl - 3. * Yl2) * g12) * WC1(CeWR, i, j)
-                    + g1g2 * (3. * Yl - Ye) * WC1(CeBR, i, j)
-                    - g2 * (yeR[j][i] * CHW + yeI[j][i] * CHWT)
-                    - g1 * (Yl + Ye)*(yeR[j][i] * CHWB + yeI[j][i] * CHWBT)
-                    + gammaH * WC1(CeWR, i, j);
-            l ++;
-            f[c + l * DF] = ((3. * cF2 - b02) * g22 +
-                    (- 3. * Ye2 + 8. * YeYl - 3. * Yl2) * g12) * WC1(CeWI, i, j)
-                    + g1g2 * (3. * Yl - Ye) * WC1(CeBI, i, j)
-                    - g2 * (yeR[j][i] * CHWT - yeI[j][i] * CHW)
-                    - g1 * (Yl + Ye)*(yeR[j][i] * CHWBT - yeI[j][i] * CHWB)
-                    + gammaH * WC1(CeWI, i, j);
-            l ++;
-            //CeB : Re and Im;
-            f[c + l * DF] = (- 3. * cF2 * g22 +
-                    (3. * Ye2 + 4. * YeYl + 3. * Yl2 - b01) * g12) * WC1(CeBR, i, j)
-                    + 4. * cF2 * g1g2 * (3. * Yl - Ye) * WC1(CeWR, i, j)
-                    - 2. * g1 * (Yl + Ye)*(yeR[j][i] * CHB + yeI[j][i] * CHBT)
-                    - 1.5 * g2 * (yeR[j][i] * CHWB + yeI[j][i] * CHWBT)
-                    + gammaH * WC1(CeBR, i, j);
-            l ++;
-            f[c + l * DF] = (- 3. * cF2 * g22 +
-                    (3. * Ye2 + 4. * YeYl + 3. * Yl2 - b01) * g12) * WC1(CeBI, i, j)
-                    + 4. * cF2 * g1g2 * (3. * Yl - Ye) * WC1(CeWI, i, j)
-                    - 2. * g1 * (Yl + Ye)*(yeR[j][i] * CHBT - yeI[j][i] * CHB)
-                    - 1.5 * g2 * (yeR[j][i] * CHWBT - yeI[j][i] * CHWB)
-                    + gammaH * WC1(CeBI, i, j);
-            l ++;
-            //CuG: Re and Im
-            f[c + l * DF] = ((10. * cF3 - 4. * cA3 - b03) * g32 - 3. * cF2 * g22
-                    + (- 3. * Yu2 + 8. * YuYq - 3. * Yq2) * g12) * WC1(CuGR, i, j)
-                    + 8. * cF2 * g2g3 * WC1(CuWR, i, j) + 4. * g1g3 * (Yu + Yq) * WC1(CuBR, i, j)
-                    - 4. * g3 * (yuR[j][i] * CHG + yuI[j][i] * CHGT)
-                    + 3. * g32 * cA3 * (yuR[j][i] * CG + yuI[j][i] * CGT)
-                    + gammaH * WC1(CuGR, i, j);
-            l ++;
-            f[c + l * DF ] = ((10. * cF3 - 4. * cA3 - b03) * g32 - 3 * cF2 * g22
-                    + (- 3. * Yu2 + 8. * YuYq - 3. * Yq2) * g12) * WC1(CuGI, i, j)
-                    + 8. * cF2 * g2g3 * WC1(CuWI, i, j) + 4. * g1g3 * (Yu + Yq) * WC1(CuBI, i, j)
-                    - 4. * g3 * (yuR[j][i] * CHGT - yuI[j][i] * CHG)
-                    + 3. * g32 * cA3 * (yuR[j][i] * CGT - yuI[j][i] * CG)
-                    + gammaH * WC1(CuGI, i, j);
-            l ++;
-            //CuW: Re and Im
-            f[c + l * DF ] = (2. * cF3 * g32 + (3. * cF2 - b02) * g22
-                    + (- 3. * Yu2 + 8. * YuYq - 3. * Yq2) * g12) * WC1(CuWR, i, j)
-                    + 2. * cF3 * g2g3 * WC1(CuGR, i, j) + g1g2 * (3. * Yq - Yu) * WC1(CuBR, i, j)
-                    - g2 * (yuR[j][i] * CHW + yuI[j][i] * CHWT)
-                    + g1 * (Yq + Yu) * (yuR[j][i] * CHWB + yuI[j][i] * CHWBT)
-                    + gammaH * WC1(CuWR, i, j);
-            l ++;
-            f[c + l * DF ] = (2. * cF3 * g32 + (3. * cF2 - b02) * g22
-                    + (- 3. * Yu2 + 8. * YuYq - 3. * Yq2) * g12) * WC1(CuWI, i, j)
-                    + 2. * cF3 * g2g3 * WC1(CuGI, i, j) + g1g2 * (3. * Yq - Yu) * WC1(CuBI, i, j)
-                    - g2 * (yuR[j][i] * CHWT - yuI[j][i] * CHW)
-                    + g1 * (Yq + Yu) * (yuR[j][i] * CHWBT - yuI[j][i] * CHWB)
-                    + gammaH * WC1(CuWI, i, j);
-            l ++;
-            //CuB: Re and Im
-            f[c + l * DF ] = (2. * cF3 * g32 - 3. * cF2 * g22 +
-                    (3. * Yu2 + 4. * YuYq + 3. * Yq2 - b01) * g12) * WC1(CuBR, i, j)
-                    + 4. * cF2 * g1g2 * (3. * Yq - Yu) * WC1(CuWR, i, j)
-                    + 4. * cF3 * g1g3 * (Yq + Yu) * WC1(CuGR, i, j)
-                    -(yuR[j][i]*(2. * g1 * (Yq + Yu) * CHB - 1.5 * g2 * CHWB)
-                    + yuI[j][i]*(2. * g1 * (Yq + Yu) * CHBT - 1.5 * g2 * CHWBT))
-                    + gammaH * WC1(CuBR, i, j);
-            l ++;
-            f[c + l * DF ] = (2. * cF3 * g32 - 3. * cF2 * g22 +
-                    (3. * Yu2 + 4. * YuYq + 3. * Yq2 - b01) * g12) * WC1(CuBI, i, j)
-                    + 4. * cF2 * g1g2 * (3. * Yq - Yu) * WC1(CuWI, i, j)
-                    + 4. * cF3 * g1g3 * (Yq + Yu) * WC1(CuGI, i, j)
-                    - (yuR[j][i]*(2. * g1 * (Yq + Yu) * CHBT - 1.5 * g2 * CHWBT)
-                    - yuI[j][i]*(2. * g1 * (Yq + Yu) * CHB - 1.5 * g2 * CHWB))
-                    + gammaH * WC1(CuBI, i, j);
-            l ++;
-
-
-            //CdG : Re and Im;
-            f[c + l * DF] = ((10. * cF3 - 4. * cA3 - b03) * g32 - 3. * cF2 * g22
-                    + (- 3. * Yd2 + 8. * YdYq - 3. * Yq2) * g12) * WC1(CdGR, i, j)
-                    + 8. * cF2 * g2g3 * WC1(CdWR, i, j) + 4. * g1g3 * (Yd + Yq) * WC1(CdBR, i, j)
-                    - 4. * g3 * (ydR[j][i] * CHG + ydI[j][i] * CHGT)
-                    + 3. * g32 * cA3 * (ydR[j][i] * CG + ydI[j][i] * CGT)
-                    + gammaH * WC1(CdGR, i, j);
-            l ++;
-            f[c + l * DF] = ((10. * cF3 - 4. * cA3 - b03) * g32 - 3. * cF2 * g22
-                    + (- 3. * Yd2 + 8. * YdYq - 3. * Yq2) * g12) * WC1(CdGI, i, j)
-                    + 8. * cF2 * g2g3 * WC1(CdWI, i, j) + 4. * g1g3 * (Yd + Yq) * WC1(CdBI, i, j)
-                    - 4. * g3 * (ydR[j][i] * CHGT - ydI[j][i] * CHG)
-                    + 3. * g32 * cA3 * (ydR[j][i] * CGT - ydI[j][i] * CG)
-                    + gammaH * WC1(CdGI, i, j);
-
-            l ++;
-            //CdW : Re and Im;
-            f[c + l * DF] = (2. * cF3 * g32 + (3. * cF2 - b02) * g22
-                    + (- 3. * Yd2 + 8. * YdYq - 3. * Yq2) * g12) * WC1(CdWR, i, j)
-                    + 2. * cF3 * g2g3 * WC1(CdGR, i, j) + g1g2 * (3. * Yq - Yd) * WC1(CdBR, i, j)
-                    - g2 * (ydR[j][i] * CHW + ydI[j][i] * CHWT)
-                    - g1 * (Yq + Yd)*(ydR[j][i] * CHWB + ydI[j][i] * CHWBT)
-                    + gammaH * WC1(CdWR, i, j);
-            l ++;
-            f[c + l * DF] = (2. * cF3 * g32 + (3. * cF2 - b02) * g22
-                    + (- 3. * Yd2 + 8. * YdYq - 3. * Yq2) * g12) * WC1(CdWI, i, j)
-                    + 2. * cF3 * g2g3 * WC1(CdGI, i, j) + g1g2 * (3. * Yq - Yd) * WC1(CdBI, i, j)
-                    - g2 * (ydR[j][i] * CHWT - ydI[j][i] * CHW)
-                    - g1 * (Yq + Yd)*(ydR[j][i] * CHWBT - ydI[j][i] * CHWB)
-                    + gammaH * WC1(CdWI, i, j);
-
-            l ++;
-            //CdB : Re and Im;
-            f[c + l * DF] = (2. * cF3 * g32 - 3. * cF2 * g22 +
-                    (3. * Yd2 + 4. * YdYq + 3. * Yq2 - b01) * g12) * WC1(CdBR, i, j)
-                    + 4. * cF2 * g1g2 * (3. * Yq - Yd) * WC1(CdWR, i, j)
-                    + 4. * cF3 * g1g3 * (Yq + Yd) * WC1(CdGR, i, j)
-                    - 2. * g1 * (Yq + Yd)*(ydR[j][i] * CHB + ydI[j][i] * CHBT)
-                    - 1.5 * g2 * (ydR[j][i] * CHWB + ydI[j][i] * CHWBT)
-                    + gammaH * WC1(CdBR, i, j);
-            l ++;
-            f[c + l * DF] = (2. * cF3 * g32 - 3. * cF2 * g22 +
-                    (3. * Yd2 + 4. * YdYq + 3. * Yq2 - b01) * g12) * WC1(CdBI, i, j)
-                    + 4. * cF2 * g1g2 * (3. * Yq - Yd) * WC1(CdWI, i, j)
-                    + 4. * cF3 * g1g3 * (Yq + Yd) * WC1(CdGI, i, j)
-                    - 2. * g1 * (Yq + Yd)*(ydR[j][i] * CHBT - ydI[j][i] * CHB)
-                    - 1.5 * g2 * (ydR[j][i] * CHWBT - ydI[j][i] * CHWB)
-                    + gammaH * WC1(CdBI, i, j);
-
-            l ++;
-            //Entries with 1 matrix product (1 summed index)
-
-            for (a = 0; a < NG; a ++) {
-                l = 0;
-                //CeW : Re and Im;
-                f[c + l * DF] += 2. * (WC1(CeWR, i, a) * geR[a][j] - WC1(CeWI, i, a) * geI[a][j])
-                        +(glR[i][a] * WC1(CeWR, a, j) - glI[i][a] * WC1(CeWI, a, j));
-                l ++;
-                f[c + l * DF] += 2. * (WC1(CeWR, i, a) * geI[a][j] + WC1(CeWI, i, a) * geR[a][j])
-                        +(glR[i][a] * WC1(CeWI, a, j) + glI[i][a] * WC1(CeWR, a, j));
-                l ++;
-
-                //CeB : Re and Im;
-                f[c + l * DF] += 2. * (WC1(CeBR, i, a) * geR[a][j] - WC1(CeBI, i, a) * geI[a][j])
-                        + 2. * (yedyeR[i][a] * WC1(CeBR, a, j) - yedyeI[i][a] * WC1(CeBI, a, j))
-                        +((glR[i][a] * WC1(CeBR, a, j) - glI[i][a] * WC1(CeBI, a, j)));
-                l ++;
-                f[c + l * DF] += 2. * (WC1(CeBR, i, a) * geI[a][j] + WC1(CeBI, i, a) * geR[a][j])
-                        + 2. * (yedyeR[i][a] * WC1(CeBI, a, j) + yedyeI[i][a] * WC1(CeBR, a, j))
-                        +((glR[i][a] * WC1(CeBI, a, j) + glI[i][a] * WC1(CeBR, a, j)));
-                l ++;
-
-                //CuG: Re and Im
-                f[c + l * DF] += 2. * ((yudyuR[i][a] - yddydR[i][a]) * WC1(CuGR, a, j)- (yudyuI[i][a] - yddydI[i][a]) * WC1(CuGI, a, j))
-                        + 2. * (WC1(CuGR, i, a) * guR[a][j] - WC1(CuGI, i, a) * guI[a][j])
-                        + (gqR[i][a] * WC1(CuGR, a, j) - gqI[i][a] * WC1(CuGI, a, j))
-                        -(WC1(CdGR, i, a) * ydyudR[a][j] - WC1(CdGI, i, a) * ydyudI[a][j]);
-                l ++;
-                f[c + l * DF] += 2. * ((yudyuR[i][a] - yddydR[i][a]) * WC1(CuGI, a, j)+ (yudyuI[i][a] - yddydI[i][a]) * WC1(CuGR, a, j))
-                        + 2. * (WC1(CuGR, i, a) * guI[a][j] + WC1(CuGI, i, a) * guR[a][j])
-                        + (gqR[i][a] * WC1(CuGI, a, j) + gqI[i][a] * WC1(CuGR, a, j))
-                        -(WC1(CdGI, i, a) * ydyudR[a][j] + WC1(CdGR, i, a) * ydyudI[a][j]);
-                l ++;
-
-                //CuW: Re and Im
-                f[c + l * DF] += 2. * (yddydR[i][a] * WC1(CuWR, a, j) - yddydI[i][a] * WC1(CuWI, a, j))
-                        + 2. * (WC1(CuWR, i, a) * guR[a][j] - WC1(CuWI, i, a) * guI[a][j])
-                        + (gqR[i][a] * WC1(CuWR, a, j) - gqI[i][a] * WC1(CuWI, a, j))
-                        -(WC1(CdWR, i, a) * ydyudR[a][j] - WC1(CdWI, i, a) * ydyudI[a][j]);
-                l ++;
-
-                f[c + l * DF] += 2. * (yddydI[i][a] * WC1(CuWR, a, j) + yddydR[i][a] * WC1(CuWI, a, j))
-                        + 2. * (WC1(CuWR, i, a) * guI[a][j] + WC1(CuWI, i, a) * guR[a][j])
-                        + (gqI[i][a] * WC1(CuWR, a, j) + gqR[i][a] * WC1(CuWI, a, j))
-                        -(WC1(CdWR, i, a) * ydyudI[a][j] + WC1(CdWI, i, a) * ydyudR[a][j]);
-                l ++;
-
-                //CuB: Re and Im
-                f[c + l * DF] += 2. * ((yudyuR[i][a] - yddydR[i][a]) * WC1(CuBR, a, j)- (yudyuI[i][a] - yddydI[i][a]) * WC1(CuBI, a, j))
-                        + 2. * (WC1(CuBR, i, a) * guR[a][j] - WC1(CuBI, i, a) * guI[a][j])
-                        + (gqR[i][a] * WC1(CuBR, a, j) - gqI[i][a] * WC1(CuBI, a, j))
-                        -(WC1(CdBR, i, a) * ydyudR[a][j] - WC1(CdBI, i, a) * ydyudI[a][j]);
-                l ++;
-
-
-                f[c + l * DF] += 2. * ((yudyuR[i][a] - yddydR[i][a]) * WC1(CuBI, a, j) + (yudyuI[i][a] - yddydI[i][a]) * WC1(CuBR, a, j))
-                        + 2. * (WC1(CuBR, i, a) * guI[a][j] + WC1(CuBI, i, a) * guR[a][j])
-                        + (gqR[i][a] * WC1(CuBI, a, j) + gqI[i][a] * WC1(CuBR, a, j))
-                        -(WC1(CdBR, i, a) * ydyudI[a][j] + WC1(CdBI, i, a) * ydyudR[a][j]);
-                l ++;
-
-                //CdG: Re and Im 
-                f[c + l * DF] += - 2. * ((yudyuR[i][a] - yddydR[i][a]) * WC1(CdGR, a, j)-(yudyuI[i][a] - yddydI[i][a]) * WC1(CdGI, a, j))
-                        -(WC1(CuGR, i, a) * yuyddR[a][j] - WC1(CuGI, i, a) * yuyddI[a][j]) +
-                        2. * (WC1(CdGR, i, a) * gdR[a][j] - WC1(CdGI, i, a) * gdI[a][j])
-                        +(gqR[i][a] * WC1(CdGR, a, j) - gqI[i][a] * WC1(CdGI, a, j));
-                l ++;
-                f[c + l * DF] += - 2. * ((yudyuR[i][a] - yddydR[i][a]) * WC1(CdGI, a, j)+(yudyuI[i][a] - yddydI[i][a]) * WC1(CdGR, a, j))
-                        -(WC1(CuGR, i, a) * yuyddI[a][j] + WC1(CuGI, i, a) * yuyddR[a][j]) +
-                        2. * (WC1(CdGR, i, a) * gdI[a][j] + WC1(CdGI, i, a) * gdR[a][j])
-                        +(gqR[i][a] * WC1(CdGI, a, j) + gqI[i][a] * WC1(CdGR, a, j));
-                l ++;
-
-                //CdW: Re and Im 
-                f[c + l * DF] += 2. * (yudyuR[i][a] * WC1(CdWR, a, j) - yudyuI[i][a] * WC1(CdWI, a, j))
-                        -(WC1(CuWR, i, a) * yuyddR[a][j] - WC1(CuWI, i, a) * yuyddI[a][j])
-                        + 2. * (WC1(CdWR, i, a) * gdR[a][j] - WC1(CdWI, i, a) * gdI[a][j])
-                        +(gqR[i][a] * WC1(CdWR, a, j) - gqI[i][a] * WC1(CdWI, a, j));
-
-                l ++;
-                f[c + l * DF] += 2. * (yudyuR[i][a] * WC1(CdWI, a, j) + yudyuI[i][a] * WC1(CdWR, a, j))
-                        -(WC1(CuWR, i, a) * yuyddI[a][j] + WC1(CuWI, i, a) * yuyddR[a][j])
-                        + 2. * (WC1(CdWR, i, a) * gdI[a][j] + WC1(CdWI, i, a) * gdR[a][j])
-                        +(gqR[i][a] * WC1(CdWI, a, j) + gqI[i][a] * WC1(CdWR, a, j));
-                l ++;
-
-                // CdB: Re and Im 
-                f[c + l * DF] += - 2. * ((yudyuR[i][a] - yddydR[i][a]) * WC1(CdBR, a, j)-(yudyuI[i][a] - yddydI[i][a]) * WC1(CdBI, a, j))
-                        -(WC1(CuBR, i, a) * yuyddR[a][j] - WC1(CuBI, i, a) * yuyddI[a][j])
-                        + 2. * (WC1(CdBR, i, a) * gdR[a][j] - WC1(CdBI, i, a) * gdI[a][j])
-                        +(gqR[i][a] * WC1(CdBR, a, j) - gqI[i][a] * WC1(CdBI, a, j));
-                l ++;
-                f[c + l * DF] += - 2. * ((yudyuI[i][a] - yddydI[i][a]) * WC1(CdBR, a, j)+(yudyuR[i][a] - yddydR[i][a]) * WC1(CdBI, a, j))
-                        -(WC1(CuBR, i, a) * yuyddI[a][j] + WC1(CuBI, i, a) * yuyddR[a][j])
-                        + 2. * (WC1(CdBR, i, a) * gdI[a][j] + WC1(CdBI, i, a) * gdR[a][j])
-                        +(gqI[i][a] * WC1(CdBR, a, j) + gqR[i][a] * WC1(CdBI, a, j));
-                l ++;
-
-                //Entries with 2 matrix products (2 summed indices) 
-                for (b = 0; b < NG; b ++) {
-                    l = 0;
-                    //CeW : Re and Im;
-                    f[c + l * DF] += - 2. * g2 * NC * (WC5(Clequ3R, i, j, a, b) * yuR[b][a]
-                            - WC5(Clequ3I, i, j, a, b) * yuI[b][a]);
-                    l ++;
-                    f[c + l * DF] += - 2. * g2 * NC * (WC5(Clequ3R, i, j, a, b) * yuI[b][a]
-                            + WC5(Clequ3I, i, j, a, b) * yuR[b][a]);
-                    l ++;
-                    //CeB : Re and Im;
-                    f[c + l * DF] += 4. * g1 * NC * (Yu + Yq)*
-                            (WC5(Clequ3R, i, j, a, b) * yuR[b][a]
-                            - WC5(Clequ3I, i, j, a, b) * yuI[b][a]);
-                    l ++;
-                    f[c + l * DF] += 4. * g1 * NC * (Yu + Yq)*
-                            (WC5(Clequ3R, i, j, a, b) * yuI[b][a]
-                            + WC5(Clequ3I, i, j, a, b) * yuR[b][a]);
-                    l ++;
-                    //CuG: Re and Im
-                    f[c + l * DF] += - g3 * (
-                            (WC5(Cquqd1R, a, j, i, b) -(0.5 / NC) * WC5(Cquqd8R, a, j, i, b)) * ydR[b][a]
-                            - (WC5(Cquqd1I, a, j, i, b) -(0.5 / NC) * WC5(Cquqd8I, a, j, i, b)) * ydI[b][a]);
-                    l ++;
-                    f[c + l * DF] += - g3 * (
-                            (WC5(Cquqd1R, a, j, i, b) -(0.5 / NC) * WC5(Cquqd8R, a, j, i, b)) * ydI[b][a]
-                            + (WC5(Cquqd1I, a, j, i, b) -(0.5 / NC) * WC5(Cquqd8I, a, j, i, b)) * ydR[b][a]);
-                    l ++;
-                    //CuW: Re and Im
-                    f[c + l * DF] += - 2. * g2 *
-                            (WC5(Clequ3R, a, b, i, j) * yeR[b][a] - WC5(Clequ3I, a, b, i, j) * yeI[b][a])
-                            + 0.25 * g2 * (
-                            (WC5(Cquqd1R, a, j, i, b) + cF3 * WC5(Cquqd8R, a, j, i, b)) * ydR[b][a]
-                            - (WC5(Cquqd1I, a, j, i, b) + cF3 * WC5(Cquqd8I, a, j, i, b)) * ydI[b][a]
-                            );
-                    l ++;
-                    f[c + l * DF] += - 2. * g2 *
-                            (WC5(Clequ3R, a, b, i, j) * yeI[b][a] + WC5(Clequ3I, a, b, i, j) * yeR[b][a])
-                            + 0.25 * g2 * (
-                            (WC5(Cquqd1R, a, j, i, b) + cF3 * WC5(Cquqd8R, a, j, i, b)) * ydI[b][a]
-                            + (WC5(Cquqd1I, a, j, i, b) + cF3 * WC5(Cquqd8I, a, j, i, b)) * ydR[b][a]
-                            );
-                    l ++;
-                    //CuB: Re and Im
-                    f[c + l * DF] += 4. * g1 * (Ye + Yl)*(
-                            WC5(Clequ3R, a, b, i, j) * yeR[b][a] - WC5(Clequ3I, a, b, i, j) * yeI[b][a])
-                            - 0.5 * g1 * (Yd + Yq)*(
-                            (WC5(Cquqd1R, a, j, i, b) + cF3 * WC5(Cquqd8R, a, j, i, b)) * ydR[b][a]
-                            - (WC5(Cquqd1I, a, j, i, b) + cF3 * WC5(Cquqd8I, a, j, i, b)) * ydI[b][a]
-                            );
-                    l ++;
-                    f[c + l * DF] += 4. * g1 * (Ye + Yl)*(
-                            WC5(Clequ3R, a, b, i, j) * yeI[b][a] + WC5(Clequ3I, a, b, i, j) * yeR[b][a])
-                            - 0.5 * g1 * (Yd + Yq)*(
-                            (WC5(Cquqd1R, a, j, i, b) + cF3 * WC5(Cquqd8R, a, j, i, b)) * ydI[b][a]
-                            + (WC5(Cquqd1I, a, j, i, b) + cF3 * WC5(Cquqd8I, a, j, i, b)) * ydR[b][a]
-                            );
-                    l ++;
-                    //CdG: Re and Im 
-                    f[c + l * DF] += - g3 * (
-                            (WC5(Cquqd1R, i, b, a, j)-(0.5 / NC) * WC5(Cquqd8R, i, b, a, j)) * yuR[b][a]
-                            -(WC5(Cquqd1I, i, b, a, j)-(0.5 / NC) * WC5(Cquqd8I, i, b, a, j)) * yuI[b][a]);
-                    l ++;
-                    f[c + l * DF] += - g3 * (
-                            (WC5(Cquqd1R, i, b, a, j)-(0.5 / NC) * WC5(Cquqd8R, i, b, a, j)) * yuI[b][a]
-                            +(WC5(Cquqd1I, i, b, a, j)-(0.5 / NC) * WC5(Cquqd8I, i, b, a, j)) * yuR[b][a]);
-                    l ++;
-                    //CdW: Re and Im 
-                    f[c + l * DF] += 0.25 * g2 * (
-                            (WC5(Cquqd1R, i, b, a, j) + cF3 * WC5(Cquqd8R, i, b, a, j)) * yuR[b][a]
-                            - (WC5(Cquqd1I, i, b, a, j) + cF3 * WC5(Cquqd8I, i, b, a, j)) * yuI[b][a]
-                            );
-                    l ++;
-                    f[c + l * DF] += 0.25 * g2 * (
-                            (WC5(Cquqd1R, i, b, a, j) + cF3 * WC5(Cquqd8R, i, b, a, j)) * yuI[b][a]
-                            + (WC5(Cquqd1I, i, b, a, j) + cF3 * WC5(Cquqd8I, i, b, a, j)) * yuR[b][a]
-                            );
-                    l ++;
-                    //CdB: Re and Im 
-                    f[c + l * DF] += - 0.5 * g1 * (Yu + Yq)*(
-                            (WC5(Cquqd1R, i, b, a, j) + cF3 * WC5(Cquqd8R, i, b, a, j)) * yuR[b][a]
-                            -(WC5(Cquqd1I, i, b, a, j) + cF3 * WC5(Cquqd8I, i, b, a, j)) * yuI[b][a]
-                            );
-                    l ++;
-                    f[c + l * DF] += - 0.5 * g1 * (Yu + Yq)*(
-                            (WC5(Cquqd1R, i, b, a, j) + cF3 * WC5(Cquqd8R, i, b, a, j)) * yuI[b][a]
-                            +(WC5(Cquqd1I, i, b, a, j) + cF3 * WC5(Cquqd8I, i, b, a, j)) * yuR[b][a]
-                            );
-                    l ++;
-                }
-            }
-
-            for (l = 0; l < 2 * N6; l ++) {
-                f[c + l * DF] *= loop_factor;
-            }
-
-            c ++;
-        }
-    }
-    c += (N6 * 2 - 1) * DF;
-
-
-    //----------------------RGE SMEFT class 7--------------------------
-    {
-
-        //CHl1R
-        for (i = 0; i < DWC2R; i ++) {
-            p = WC2R_indices[i][0];
-            r = WC2R_indices[i][1];
-            //RGE 2
-            f[c] = 0.;
-            f[c] = - 0.5 * yedyeR[p][r] *(CHBOX + CHD) + 2. * gammaH * WC2R(CHl1R, p, r);
-            for (t = 0; t < NG; t ++) {
-                f[c] += 1.5 * (yedyeR[p][t] *(WC2R(CHl1R, t, r) + 3. * WC2R(CHl3R, t, r))
-                        - yedyeI[p][t] *(WC2I(CHl1I, t, r) + 3. * WC2I(CHl3I, t, r)))
-                        + 1.5 * ((WC2R(CHl1R, p, t) + 3. * WC2R(CHl3R, p, t)) * yedyeR[t][r]
-                        -(WC2I(CHl1I, p, t) + 3. * WC2I(CHl3I, p, t)) * yedyeI[t][r])
-                        +(glR[p][t] * WC2R(CHl1R, t, r) - glI[p][t] * WC2I(CHl1I, t, r))
-                        +(WC2R(CHl1R, p, t) * glR[t][r] - WC2I(CHl1I, p, t) * glI[t][r]);
-
-                for (s = 0; s < NG; s ++) {
-                    f[c] += - ((yedagR[p][s] * WC2R(CHeR, s, t) - yedagI[p][s] * WC2I(CHeI, s, t)) * yeR[t][r]
-                            -(yedagI[p][s] * WC2R(CHeR, s, t) + yedagR[p][s] * WC2I(CHeI, s, t)) * yeI[t][r])
-                            + 2. * (WC7R(CleR, p, r, s, t) * geR[t][s] - WC7I(CleI, p, r, s, t) * geI[t][s])
-                            +((- 2. * WC6R(CllR, p, r, s, t) - 2. * WC6R(CllR, s, t, p, r)
-                            - WC6R(CllR, p, t, s, r) - WC6R(CllR, s, r, p, t)) * yedyeR[t][s]
-                            -(- 2. * WC6I(CllI, p, r, s, t) - 2. * WC6I(CllI, s, t, p, r)
-                            - WC6I(CllI, p, t, s, r) - WC6I(CllI, s, r, p, t)) * yedyeI[t][s])
-                            - 2. * NC * (WC7R(Clq1R, p, r, s, t)*(yddydR[t][s] - yudyuR[t][s])
-                            - WC7I(Clq1I, p, r, s, t)*(yddydI[t][s] - yudyuI[t][s]))
-                            - 2. * NC * (WC7R(CluR, p, r, s, t) * guR[t][s] - WC7I(CluI, p, r, s, t) * guI[t][s])
-                            + 2. * NC * (WC7R(CldR, p, r, s, t) * gdR[t][s] - WC7I(CldI, p, r, s, t) * gdI[t][s]);
-                }
-            }
-            //Necessary since [RGE2] and [RGE3] use different indices.
-            r = WC2R_indices[i][0];
-            s = WC2R_indices[i][1];
-            //RGE 3
-            f[c] += 0.5 * xiB * g12 * delta[r][s] * Yl
-                    + FOUR_THIRDS * g12 * Yh2 * WC2R(CHl1R, r, s);
-            for (w = 0; w < NG; w ++) {
-                f[c] += FOUR_THIRDS * g12 * Yh * NC * Yd * WC7R(CldR, r, s, w, w)
-                        + FOUR_THIRDS * g12 * YhYe * WC7R(CleR, r, s, w, w)
-                        + FOUR_THIRDS * g12 * YhYl * (
-                        2. * WC6R(CllR, r, s, w, w) + WC6R(CllR, r, w, w, s)
-                        + WC6R(CllR, w, s, r, w) + 2. * WC6R(CllR, w, w, r, s))
-                        + EIGHT_THIRDS * g12 * NC * YhYq * WC7R(Clq1R, r, s, w, w)
-                        + FOUR_THIRDS * g12 * NC * YhYu * WC7R(CluR, r, s, w, w);
-            }
-
-            f[c] *= loop_factor;
-            c ++;
-        }
-        //CHl1I
-        for (i = 0; i < DWC2I; i ++) {
-            p = WC2I_indices[i][0];
-            r = WC2I_indices[i][1];
-            //RGE 2
-            f[c] = - 0.5 * yedyeI[p][r] *(CHBOX + CHD) + 2. * gammaH * WC2I(CHl1I, p, r);
-            for (t = 0; t < NG; t ++) {
-                f[c] += 1.5 * (yedyeI[p][t] *(WC2R(CHl1R, t, r) + 3. * WC2R(CHl3R, t, r))
-                        + yedyeR[p][t] *(WC2I(CHl1I, t, r) + 3. * WC2I(CHl3I, t, r)))
-                        + 1.5 * ((WC2R(CHl1R, p, t) + 3. * WC2R(CHl3R, p, t)) * yedyeI[t][r]
-                        +(WC2I(CHl1I, p, t) + 3. * WC2I(CHl3I, p, t)) * yedyeR[t][r])
-                        +(glI[p][t] * WC2R(CHl1R, t, r) + glR[p][t] * WC2I(CHl1I, t, r))
-                        +(WC2R(CHl1R, p, t) * glI[t][r] + WC2I(CHl1I, p, t) * glR[t][r]);
-
-                for (s = 0; s < NG; s ++) {
-                    f[c] += - ((yedagR[p][s] * WC2R(CHeR, s, t) - yedagI[p][s] * WC2I(CHeI, s, t)) * yeI[t][r]
-                            +(yedagI[p][s] * WC2R(CHeR, s, t) + yedagR[p][s] * WC2I(CHeI, s, t)) * yeR[t][r])
-                            + 2. * (WC7R(CleR, p, r, s, t) * geI[t][s] + WC7I(CleI, p, r, s, t) * geR[t][s])
-                            +((- 2. * WC6R(CllR, p, r, s, t) - 2. * WC6R(CllR, s, t, p, r)
-                            - WC6R(CllR, p, t, s, r) - WC6R(CllR, s, r, p, t)) * yedyeI[t][s]
-                            +(- 2. * WC6I(CllI, p, r, s, t) - 2. * WC6I(CllI, s, t, p, r)
-                            - WC6I(CllI, p, t, s, r) - WC6I(CllI, s, r, p, t)) * yedyeR[t][s])
-                            - 2. * NC * (WC7R(Clq1R, p, r, s, t)*(yddydI[t][s] - yudyuI[t][s])
-                            + WC7I(Clq1I, p, r, s, t)*(yddydR[t][s] - yudyuR[t][s]))
-                            - 2. * NC * (WC7R(CluR, p, r, s, t) * guI[t][s] + WC7I(CluI, p, r, s, t) * guR[t][s])
-                            + 2. * NC * (WC7R(CldR, p, r, s, t) * gdI[t][s] + WC7I(CldI, p, r, s, t) * gdR[t][s]);
-                }
-            }
-
-            //Necessary since RGE 2 and RGE 3 use different indices.
-            r = WC2I_indices[i][0];
-            s = WC2I_indices[i][1];
-            //RGE 3
-            f[c] += FOUR_THIRDS * g12 * Yh2 * WC2I(CHl1I, r, s);
-            for (w = 0; w < NG; w ++) {
-                f[c] += FOUR_THIRDS * g12 * Yh * NC * Yd * WC7I(CldI, r, s, w, w)
-                        + FOUR_THIRDS * g12 * YhYe * WC7I(CleI, r, s, w, w)
-                        + FOUR_THIRDS * g12 * YhYl * (
-                        2. * WC6I(CllI, r, s, w, w) + WC6I(CllI, r, w, w, s)
-                        + WC6I(CllI, w, s, r, w) + 2. * WC6I(CllI, w, w, r, s))
-                        + EIGHT_THIRDS * g12 * NC * YhYq * WC7I(Clq1I, r, s, w, w)
-                        + FOUR_THIRDS * g12 * NC * YhYu * WC7I(CluI, r, s, w, w);
-            }
-
-
-            f[c] *= loop_factor;
-            c ++;
-        }
-
-
-
-        //CHl3R
-        for (i = 0; i < DWC2R; i ++) {
-            p = WC2R_indices[i][0];
-            r = WC2R_indices[i][1];
-            //RGE 2
-            f[c] = - 0.5 * yedyeR[p][r] * CHBOX + 2. * gammaH * WC2R(CHl3R, p, r);
-            for (t = 0; t < NG; t ++) {
-                f[c] += 0.5 * (yedyeR[p][t]*(3. * WC2R(CHl1R, t, r) + WC2R(CHl3R, t, r))
-                        - yedyeI[p][t]*(3. * WC2I(CHl1I, t, r) + WC2I(CHl3I, t, r)))
-                        + 0.5 * ((3. * WC2R(CHl1R, p, t) + WC2R(CHl3R, p, t)) * yedyeR[t][r]
-                        -(3. * WC2I(CHl1I, p, t) + WC2I(CHl3I, p, t)) * yedyeI[t][r])
-                        +(glR[p][t] * WC2R(CHl3R, t, r) - glI[p][t] * WC2I(CHl3I, t, r))
-                        +(WC2R(CHl3R, p, t) * glR[t][r] - WC2I(CHl3I, p, t) * glI[t][r]);
-                for (s = 0; s < NG; s ++) {
-                    f[c] += - ((WC6R(CllR, p, t, s, r) + WC6R(CllR, s, r, p, t)) * yedyeR[t][s]
-                            -(WC6I(CllI, p, t, s, r) + WC6I(CllI, s, r, p, t)) * yedyeI[t][s])
-                            - 2. * NC * (WC7R(Clq3R, p, r, s, t)*(yddydR[t][s] + yudyuR[t][s])
-                            - WC7I(Clq3I, p, r, s, t)*(yddydI[t][s] + yudyuI[t][s]));
-                }
-            }
-            //Necessary since RGE 2 and RGE 3 use different indices.
-            r = WC2R_indices[i][0];
-            s = WC2R_indices[i][1];
-            //RGE 3
-            f[c] += ONE_SIXTH * g22 * CHBOX * delta[r][s] + ONE_THIRD * g22 * WC2R(CHl3R, r, s)
-                    - 6. * g22 * WC2R(CHl3R, r, s);
-            for (w = 0; w < NG; w ++) {
-                f[c] += TWO_THIRDS * g22 * delta[r][s]*
-                        (WC2R(CHl3R, w, w) + NC * WC2R(CHq3R, w, w))
-                        + ONE_THIRD * g22 * (WC6R(CllR, r, w, w, s) + WC6R(CllR, w, s, r, w))
-                        + TWO_THIRDS * g22 * NC * WC7R(Clq3R, r, s, w, w);
-            }
-            f[c] *= loop_factor;
-            c ++;
-        }
-
-
-        //CHl3I
-        for (i = 0; i < DWC2I; i ++) {
-            p = WC2I_indices[i][0];
-            r = WC2I_indices[i][1];
-            //RGE 2
-            f[c] = - 0.5 * yedyeI[p][r] * CHBOX + 2. * gammaH * WC2I(CHl3I, p, r);
-            for (t = 0; t < NG; t ++) {
-                f[c] += 0.5 * (yedyeI[p][t]*(3. * WC2R(CHl1R, t, r) + WC2R(CHl3R, t, r))
-                        + yedyeR[p][t]*(3. * WC2I(CHl1I, t, r) + WC2I(CHl3I, t, r)))
-                        + 0.5 * ((3. * WC2R(CHl1R, p, t) + WC2R(CHl3R, p, t)) * yedyeI[t][r]
-                        +(3. * WC2I(CHl1I, p, t) + WC2I(CHl3I, p, t)) * yedyeR[t][r])
-                        +(glI[p][t] * WC2R(CHl3R, t, r) + glR[p][t] * WC2I(CHl3I, t, r))
-                        +(WC2R(CHl3R, p, t) * glI[t][r] + WC2I(CHl3I, p, t) * glR[t][r]);
-                for (s = 0; s < NG; s ++) {
-                    f[c] += - ((WC6R(CllR, p, t, s, r) + WC6R(CllR, s, r, p, t)) * yedyeI[t][s]
-                            +(WC6I(CllI, p, t, s, r) + WC6I(CllI, s, r, p, t)) * yedyeR[t][s])
-                            - 2. * NC * (WC7R(Clq3R, p, r, s, t)*(yddydI[t][s] + yudyuI[t][s])
-                            + WC7I(Clq3I, p, r, s, t)*(yddydR[t][s] + yudyuR[t][s]));
-                }
-            }
-            //Necessary since RGE 2 and RGE 3 use different indices.
-            r = WC2I_indices[i][0];
-            s = WC2I_indices[i][1];
-            //RGE 3  
-            f[c] += ONE_THIRD * g22 * WC2I(CHl3I, r, s)
-                    - 6. * g22 * WC2I(CHl3I, r, s);
-            for (w = 0; w < NG; w ++) {
-                f[c] += ONE_THIRD * g22 * (WC6I(CllI, r, w, w, s) + WC6I(CllI, w, s, r, w))
-                        + TWO_THIRDS * g22 * NC * WC7I(Clq3I, r, s, w, w);
-            }
-            f[c] *= loop_factor;
-            c ++;
-        }
-
-
-        //CHeR
-        for (i = 0; i < DWC2R; i ++) {
-            p = WC2R_indices[i][0];
-            r = WC2R_indices[i][1];
-            //RGE 2
-            f[c] = geR[p][r]*(CHBOX + CHD) + 2. * gammaH * WC2R(CHeR, p, r);
-            for (t = 0; t < NG; t ++) {
-                f[c] += 4. * (geR[p][t] * WC2R(CHeR, t, r) - geI[p][t] * WC2I(CHeI, t, r))
-                        + 4. * (WC2R(CHeR, p, t) * geR[t][r] - WC2I(CHeI, p, t) * geI[t][r]);
-
-                for (s = 0; s < NG; s ++) {
-                    f[c] += - 2. * ((yeR[p][s] * WC2R(CHl1R, s, t) - yeI[p][s] * WC2I(CHl1I, s, t)) * yedagR[t][r]
-                            - (yeI[p][s] * WC2R(CHl1R, s, t) + yeR[p][s] * WC2I(CHl1I, s, t)) * yedagI[t][r])
-                            - 2. * (WC7R(CleR, s, t, p, r) * yedyeR[t][s] - WC7I(CleI, s, t, p, r) * yedyeI[t][s])
-                            + 2. * ((WC8R(CeeR, p, r, s, t) + WC8R(CeeR, s, t, p, r)
-                            + WC8R(CeeR, p, t, s, r) + WC8R(CeeR, s, r, p, t)) * geR[t][s]
-                            -(WC8I(CeeI, p, r, s, t) + WC8I(CeeI, s, t, p, r)
-                            + WC8I(CeeI, p, t, s, r) + WC8I(CeeI, s, r, p, t)) * geI[t][s])
-                            - 2. * NC * (WC7R(CeuR, p, r, s, t) * guR[t][s] - WC7I(CeuI, p, r, s, t) * guI[t][s])
-                            + 2. * NC * (WC7R(CedR, p, r, s, t) * gdR[t][s] - WC7I(CedI, p, r, s, t) * gdI[t][s])
-                            - 2. * NC * (WC7R(CqeR, s, t, p, r)*(yddydR[t][s] - yudyuR[t][s])
-                            - WC7I(CqeI, s, t, p, r)*(yddydI[t][s] - yudyuI[t][s]));
-                }
-            }
-            //Necessary since RGE 2 and RGE 3 use different indices.
-            r = WC2R_indices[i][0];
-            s = WC2R_indices[i][1];
-            //RGE 3
-            f[c] += 0.5 * xiB * g12 * delta[r][s] * Ye
-                    + FOUR_THIRDS * g12 * Yh2 * WC2R(CHeR, r, s);
-            for (w = 0; w < NG; w ++) {
-                f[c] += FOUR_THIRDS * NC * g12 * YhYd * WC7R(CedR, r, s, w, w)
-                        + FOUR_THIRDS * g12 * YhYe *
-                        (WC8R(CeeR, r, s, w, w) + WC8R(CeeR, r, w, w, s)
-                        + WC8R(CeeR, w, s, r, w) + WC8R(CeeR, w, w, r, s))
-                        + FOUR_THIRDS * g12 * NC * YhYu * WC7R(CeuR, r, s, w, w)
-                        + EIGHT_THIRDS * g12 * YhYl * WC7R(CleR, w, w, r, s)
-                        + EIGHT_THIRDS * g12 * NC * YhYq * WC7R(CqeR, w, w, r, s);
-            }
-            f[c] *= loop_factor;
-            c ++;
-        }
-
-
-        //CHeI
-        for (i = 0; i < DWC2I; i ++) {
-            p = WC2I_indices[i][0];
-            r = WC2I_indices[i][1];
-            //RGE 2
-            f[c] = geI[p][r]*(CHBOX + CHD) + 2. * gammaH * WC2I(CHeI, p, r);
-            for (t = 0; t < NG; t ++) {
-                f[c] += 4. * (geI[p][t] * WC2R(CHeR, t, r) + geR[p][t] * WC2I(CHeI, t, r))
-                        + 4. * (WC2R(CHeR, p, t) * geI[t][r] + WC2I(CHeI, p, t) * geR[t][r]);
-
-                for (s = 0; s < NG; s ++) {
-                    f[c] += - 2. * ((yeR[p][s] * WC2R(CHl1R, s, t) - yeI[p][s] * WC2I(CHl1I, s, t)) * yedagI[t][r]
-                            +(yeI[p][s] * WC2R(CHl1R, s, t) + yeR[p][s] * WC2I(CHl1I, s, t)) * yedagR[t][r])
-                            - 2. * (WC7R(CleR, s, t, p, r) * yedyeI[t][s] + WC7I(CleI, s, t, p, r) * yedyeR[t][s])
-                            + 2. * ((WC8R(CeeR, p, r, s, t) + WC8R(CeeR, s, t, p, r)
-                            + WC8R(CeeR, p, t, s, r) + WC8R(CeeR, s, r, p, t)) * geI[t][s]
-                            +(WC8I(CeeI, p, r, s, t) + WC8I(CeeI, s, t, p, r)
-                            + WC8I(CeeI, p, t, s, r) + WC8I(CeeI, s, r, p, t)) * geR[t][s])
-                            - 2. * NC * (WC7R(CeuR, p, r, s, t) * guI[t][s] + WC7I(CeuI, p, r, s, t) * guR[t][s])
-                            + 2. * NC * (WC7R(CedR, p, r, s, t) * gdI[t][s] + WC7I(CedI, p, r, s, t) * gdR[t][s])
-                            - 2. * NC * (WC7R(CqeR, s, t, p, r)*(yddydI[t][s] - yudyuI[t][s])
-                            + WC7I(CqeI, s, t, p, r)*(yddydR[t][s] - yudyuR[t][s]));
-                }
-            }
-            //Necessary since RGE 2 and RGE 3 use different indices.
-            r = WC2I_indices[i][0];
-            s = WC2I_indices[i][1];
-            //RGE 3
-            f[c] += FOUR_THIRDS * g12 * Yh2 * WC2I(CHeI, r, s);
-            for (w = 0; w < NG; w ++) {
-                f[c] += FOUR_THIRDS * NC * g12 * YhYd * WC7I(CedI, r, s, w, w)
-                        + FOUR_THIRDS * g12 * YhYe *
-                        (WC8I(CeeI, r, s, w, w) + WC8I(CeeI, r, w, w, s)
-                        + WC8I(CeeI, w, s, r, w) + WC8I(CeeI, w, w, r, s))
-                        + FOUR_THIRDS * g12 * NC * YhYu * WC7I(CeuI, r, s, w, w)
-                        + EIGHT_THIRDS * g12 * YhYl * WC7I(CleI, w, w, r, s)
-                        + EIGHT_THIRDS * g12 * NC * YhYq * WC7I(CqeI, w, w, r, s);
-            }
-            f[c] *= loop_factor;
-            c ++;
-        }
-
-        //CHq1R
-        for (i = 0; i < DWC2R; i ++) {
-            p = WC2R_indices[i][0];
-            r = WC2R_indices[i][1];
-            //RGE 2
-            f[c] = 0.5 * (yudyuR[p][r] - yddydR[p][r])*(CHBOX + CHD) + 2. * gammaH * WC2R(CHq1R, p, r);
-            for (t = 0; t < NG; t ++) {
-                f[c] += 1.5 * ((yddydR[p][t] + yudyuR[p][t]) * WC2R(CHq1R, t, r)
-                        -(yddydI[p][t] + yudyuI[p][t]) * WC2I(CHq1I, t, r))
-                        + 1.5 * (WC2R(CHq1R, p, t)*(yddydR[t][r] + yudyuR[t][r])
-                        - WC2I(CHq1I, p, t)*(yddydI[t][r] + yudyuI[t][r]))
-                        + 4.5 * ((yddydR[p][t] - yudyuR[p][t]) * WC2R(CHq3R, t, r)
-                        -(yddydI[p][t] - yudyuI[p][t]) * WC2I(CHq3I, t, r))
-                        + 4.5 * (WC2R(CHq3R, p, t)*(yddydR[t][r] - yudyuR[t][r])
-                        - WC2I(CHq3I, p, t)*(yddydI[t][r] - yudyuI[t][r]))
-                        +(gqR[p][t] * WC2R(CHq1R, t, r) - gqI[p][t] * WC2I(CHq1I, t, r))
-                        +(WC2R(CHq1R, p, t) * gqR[t][r] - WC2I(CHq1I, p, t) * gqI[t][r])
-                        ;
-                for (s = 0; s < NG; s ++) {
-                    f[c] += - ((yudagR[p][s] * WC2R(CHuR, s, t) - yudagI[p][s] * WC2I(CHuI, s, t)) * yuR[t][r]
-                            -(yudagI[p][s] * WC2R(CHuR, s, t) + yudagR[p][s] * WC2I(CHuI, s, t)) * yuI[t][r])
-                            -((yddagR[p][s] * WC2R(CHdR, s, t) - yddagI[p][s] * WC2I(CHdI, s, t)) * ydR[t][r]
-                            -(yddagI[p][s] * WC2R(CHdR, s, t) + yddagR[p][s] * WC2I(CHdI, s, t)) * ydI[t][r])
-                            + 2. * (WC7R(CqeR, p, r, s, t) * geR[t][s] - WC7I(CqeI, p, r, s, t) * geI[t][s])
-                            - 2. * (WC7R(Clq1R, s, t, p, r) * yedyeR[t][s] - WC7I(Clq1I, s, t, p, r) * yedyeI[t][s])
-                            -(
-                            (2. * NC * WC6R(Cqq1R, p, r, s, t) + 2. * NC * WC6R(Cqq1R, s, t, p, r)
-                            + WC6R(Cqq1R, p, t, s, r) + WC6R(Cqq1R, s, r, p, t)
-                            + 3. * WC6R(Cqq3R, p, t, s, r) + 3. * WC6R(Cqq3R, s, r, p, t))*(yddydR[t][s] - yudyuR[t][s])
-                            -(2. * NC * WC6I(Cqq1I, p, r, s, t) + 2. * NC * WC6I(Cqq1I, s, t, p, r)
-                            + WC6I(Cqq1I, p, t, s, r) + WC6I(Cqq1I, s, r, p, t)
-                            + 3. * WC6I(Cqq3I, p, t, s, r) + 3. * WC6I(Cqq3I, s, r, p, t))*(yddydI[t][s] - yudyuI[t][s])
-                            )
-                            - 2. * NC * (WC7R(Cqu1R, p, r, s, t) * guR[t][s] - WC7I(Cqu1I, p, r, s, t) * guI[t][s])
-                            + 2. * NC * (WC7R(Cqd1R, p, r, s, t) * gdR[t][s] - WC7I(Cqd1I, p, r, s, t) * gdI[t][s]);
-
-                }
-            }
-            //Necessary since RGE 2 and RGE 3 use different indices.
-            r = WC2R_indices[i][0];
-            s = WC2R_indices[i][1];
-            f[c] += 0.5 * xiB * g12 * delta[r][s] * Yq
-                    + FOUR_THIRDS * g12 * Yh2 * WC2R(CHq1R, r, s);
-            for (w = 0; w < NG; w ++) {
-                f[c] += EIGHT_THIRDS * g12 * YhYl * WC7R(Clq1R, w, w, r, s)
-                        + FOUR_THIRDS * g12 * NC * YhYd * WC7R(Cqd1R, r, s, w, w)
-                        + FOUR_THIRDS * g12 * YhYe * WC7R(CqeR, r, s, w, w)
-                        + FOUR_THIRDS * g12 * YhYq * (
-                        2. * NC * WC6R(Cqq1R, r, s, w, w) + WC6R(Cqq1R, r, w, w, s)
-                        + WC6R(Cqq1R, w, s, r, w) + 2. * NC * WC6R(Cqq1R, w, w, r, s))
-                        + 4. * g12 * YhYq *
-                        (WC6R(Cqq3R, r, w, w, s) + WC6R(Cqq3R, w, s, r, w))
-                        + FOUR_THIRDS * g12 * NC * YhYu * WC7R(Cqu1R, r, s, w, w);
-            }
-
-            f[c] *= loop_factor;
-            c ++;
-        }
-
-
-
-        //CHq1I
-        for (i = 0; i < DWC2I; i ++) {
-            p = WC2I_indices[i][0];
-            r = WC2I_indices[i][1];
-            //RGE 2
-            f[c] = 0.5 * (yudyuI[p][r] - yddydI[p][r])*(CHBOX + CHD) + 2. * gammaH * WC2I(CHq1I, p, r);
-            for (t = 0; t < NG; t ++) {
-                f[c] += 1.5 * ((yddydI[p][t] + yudyuI[p][t]) * WC2R(CHq1R, t, r)
-                        +(yddydR[p][t] + yudyuR[p][t]) * WC2I(CHq1I, t, r))
-                        + 1.5 * (WC2R(CHq1R, p, t)*(yddydI[t][r] + yudyuI[t][r])
-                        + WC2I(CHq1I, p, t)*(yddydR[t][r] + yudyuR[t][r]))
-                        + 4.5 * ((yddydI[p][t] - yudyuI[p][t]) * WC2R(CHq3R, t, r)
-                        +(yddydR[p][t] - yudyuR[p][t]) * WC2I(CHq3I, t, r))
-                        + 4.5 * (WC2R(CHq3R, p, t)*(yddydI[t][r] - yudyuI[t][r])
-                        + WC2I(CHq3I, p, t)*(yddydR[t][r] - yudyuR[t][r]))
-                        +(gqI[p][t] * WC2R(CHq1R, t, r) + gqR[p][t] * WC2I(CHq1I, t, r))
-                        +(WC2R(CHq1R, p, t) * gqI[t][r] + WC2I(CHq1I, p, t) * gqR[t][r])
-                        ;
-                for (s = 0; s < NG; s ++) {
-                    f[c] += - ((yudagR[p][s] * WC2R(CHuR, s, t) - yudagI[p][s] * WC2I(CHuI, s, t)) * yuI[t][r]
-                            +(yudagI[p][s] * WC2R(CHuR, s, t) + yudagR[p][s] * WC2I(CHuI, s, t)) * yuR[t][r])
-                            -((yddagR[p][s] * WC2R(CHdR, s, t) - yddagI[p][s] * WC2I(CHdI, s, t)) * ydI[t][r]
-                            +(yddagI[p][s] * WC2R(CHdR, s, t) + yddagR[p][s] * WC2I(CHdI, s, t)) * ydR[t][r])
-                            + 2. * (WC7R(CqeR, p, r, s, t) * geI[t][s] + WC7I(CqeI, p, r, s, t) * geR[t][s])
-                            - 2. * (WC7R(Clq1R, s, t, p, r) * yedyeI[t][s] + WC7I(Clq1I, s, t, p, r) * yedyeR[t][s])
-                            -(
-                            (2. * NC * WC6R(Cqq1R, p, r, s, t) + 2. * NC * WC6R(Cqq1R, s, t, p, r)
-                            + WC6R(Cqq1R, p, t, s, r) + WC6R(Cqq1R, s, r, p, t)
-                            + 3. * WC6R(Cqq3R, p, t, s, r) + 3. * WC6R(Cqq3R, s, r, p, t))*(yddydI[t][s] - yudyuI[t][s])
-                            +(2. * NC * WC6I(Cqq1I, p, r, s, t) + 2. * NC * WC6I(Cqq1I, s, t, p, r)
-                            + WC6I(Cqq1I, p, t, s, r) + WC6I(Cqq1I, s, r, p, t)
-                            + 3. * WC6I(Cqq3I, p, t, s, r) + 3. * WC6I(Cqq3I, s, r, p, t))*(yddydR[t][s] - yudyuR[t][s])
-                            )
-                            - 2. * NC * (WC7R(Cqu1R, p, r, s, t) * guI[t][s] + WC7I(Cqu1I, p, r, s, t) * guR[t][s])
-                            + 2. * NC * (WC7R(Cqd1R, p, r, s, t) * gdI[t][s] + WC7I(Cqd1I, p, r, s, t) * gdR[t][s]);
-
-                }
-            }
-            //Necessary since RGE 2 and RGE 3 use different indices.
-            r = WC2I_indices[i][0];
-            s = WC2I_indices[i][1];
-            f[c] += FOUR_THIRDS * g12 * Yh2 * WC2I(CHq1I, r, s);
-            for (w = 0; w < NG; w ++) {
-                f[c] += EIGHT_THIRDS * g12 * YhYl * WC7I(Clq1I, w, w, r, s)
-                        + FOUR_THIRDS * g12 * NC * YhYd * WC7I(Cqd1I, r, s, w, w)
-                        + FOUR_THIRDS * g12 * YhYe * WC7I(CqeI, r, s, w, w)
-                        + FOUR_THIRDS * g12 * YhYq * (
-                        2. * NC * WC6I(Cqq1I, r, s, w, w) + WC6I(Cqq1I, r, w, w, s)
-                        + WC6I(Cqq1I, w, s, r, w) + 2. * NC * WC6I(Cqq1I, w, w, r, s))
-                        + 4. * g12 * YhYq *
-                        (WC6I(Cqq3I, r, w, w, s) + WC6I(Cqq3I, w, s, r, w))
-                        + FOUR_THIRDS * g12 * NC * YhYu * WC7I(Cqu1I, r, s, w, w);
-            }
-            f[c] *= loop_factor;
-            c ++;
-        }
-
-
-        //CHq3R 
-        for (i = 0; i < DWC2R; i ++) {
-            p = WC2R_indices[i][0];
-            r = WC2R_indices[i][1];
-            //RGE 2
-            f[c] = - 0.5 * (yudyuR[p][r] + yddydR[p][r]) * CHBOX + 2. * gammaH * WC2R(CHq3R, p, r);
-            for (t = 0; t < NG; t ++) {
-                f[c] += 1.5 * ((yddydR[p][t] - yudyuR[p][t]) * WC2R(CHq1R, t, r)
-                        -(yddydI[p][t] - yudyuI[p][t]) * WC2I(CHq1I, t, r))
-                        + 1.5 * (WC2R(CHq1R, p, t)*(yddydR[t][r] - yudyuR[t][r])
-                        - WC2I(CHq1I, p, t)*(yddydI[t][r] - yudyuI[t][r]))
-
-                        + 0.5 * ((yddydR[p][t] + yudyuR[p][t]) * WC2R(CHq3R, t, r)
-                        -(yddydI[p][t] + yudyuI[p][t]) * WC2I(CHq3I, t, r))
-                        + 0.5 * (WC2R(CHq3R, p, t)*(yddydR[t][r] + yudyuR[t][r])
-                        - WC2I(CHq3I, p, t)*(yddydI[t][r] + yudyuI[t][r]))
-
-                        +(gqR[p][t] * WC2R(CHq3R, t, r) - gqI[p][t] * WC2I(CHq3I, t, r))
-                        +(WC2R(CHq3R, p, t) * gqR[t][r] - WC2I(CHq3I, p, t) * gqI[t][r]);
-
-
-                for (s = 0; s < NG; s ++) {
-                    f[c] += - (
-                            (2. * NC * WC6R(Cqq3R, p, r, s, t) + 2. * NC * WC6R(Cqq3R, s, t, p, r)
-                            + WC6R(Cqq1R, p, t, s, r) + WC6R(Cqq1R, s, r, p, t)
-                            - WC6R(Cqq3R, p, t, s, r) - WC6R(Cqq3R, s, r, p, t))*(yddydR[t][s] + yudyuR[t][s])
-                            -(2. * NC * WC6I(Cqq3I, p, r, s, t) + 2. * NC * WC6I(Cqq3I, s, t, p, r)
-                            + WC6I(Cqq1I, p, t, s, r) + WC6I(Cqq1I, s, r, p, t)
-                            - WC6I(Cqq3I, p, t, s, r) - WC6I(Cqq3I, s, r, p, t))* (yddydI[t][s] + yudyuI[t][s])
-                            )
-                            - 2. * (WC7R(Clq3R, s, t, p, r) * yedyeR[t][s] - WC7I(Clq3I, s, t, p, r) * yedyeI[t][s]);
-                }
-            }
-            //Necessary since RGE 2 and RGE 3 use different indices.
-            r = WC2R_indices[i][0];
-            s = WC2R_indices[i][1];
-            //RGE 3
-            f[c] += ONE_SIXTH * g22 * CHBOX * delta[r][s]
-                    + ONE_THIRD * g22 * WC2R(CHq3R, r, s) - 6. * g22 * WC2R(CHq3R, r, s);
-            for (w = 0; w < NG; w ++) {
-                f[c] += TWO_THIRDS * g22 * delta[r][s]*
-                        (WC2R(CHl3R, w, w) + NC * WC2R(CHq3R, w, w))
-                        + TWO_THIRDS * g22 * WC7R(Clq3R, w, w, r, s)
-                        + ONE_THIRD * g22 * (WC6R(Cqq1R, r, w, w, s) + WC6R(Cqq1R, w, s, r, w))
-                        + ONE_THIRD * g22 *
-                        (2. * NC * WC6R(Cqq3R, r, s, w, w) - WC6R(Cqq3R, r, w, w, s)
-                        - WC6R(Cqq3R, w, s, r, w) + 2. * NC * WC6R(Cqq3R, w, w, r, s));
-            }
-            f[c] *= loop_factor;
-            c ++;
-        }
-
-        //CHq3I
-        for (i = 0; i < DWC2I; i ++) {
-            p = WC2I_indices[i][0];
-            r = WC2I_indices[i][1];
-            //RGE 2
-            f[c] = - 0.5 * (yudyuI[p][r] + yddydI[p][r]) * CHBOX + 2. * gammaH * WC2I(CHq3I, p, r);
-            for (t = 0; t < NG; t ++) {
-                f[c] += 1.5 * ((yddydI[p][t] - yudyuI[p][t]) * WC2R(CHq1R, t, r)
-                        +(yddydR[p][t] - yudyuR[p][t]) * WC2I(CHq1I, t, r))
-                        + 1.5 * (WC2R(CHq1R, p, t)*(yddydI[t][r] - yudyuI[t][r])
-                        + WC2I(CHq1I, p, t)*(yddydR[t][r] - yudyuR[t][r]))
-
-                        + 0.5 * ((yddydI[p][t] + yudyuI[p][t]) * WC2R(CHq3R, t, r)
-                        +(yddydR[p][t] + yudyuR[p][t]) * WC2I(CHq3I, t, r))
-                        + 0.5 * (WC2R(CHq3R, p, t)*(yddydI[t][r] + yudyuI[t][r])
-                        + WC2I(CHq3I, p, t)*(yddydR[t][r] + yudyuR[t][r]))
-
-                        +(gqI[p][t] * WC2R(CHq3R, t, r) + gqR[p][t] * WC2I(CHq3I, t, r))
-                        +(WC2R(CHq3R, p, t) * gqI[t][r] + WC2I(CHq3I, p, t) * gqR[t][r]);
-
-
-                for (s = 0; s < NG; s ++) {
-                    f[c] += - (
-                            (2. * NC * WC6R(Cqq3R, p, r, s, t) + 2. * NC * WC6R(Cqq3R, s, t, p, r)
-                            + WC6R(Cqq1R, p, t, s, r) + WC6R(Cqq1R, s, r, p, t)
-                            - WC6R(Cqq3R, p, t, s, r) - WC6R(Cqq3R, s, r, p, t))*(yddydI[t][s] + yudyuI[t][s])
-                            +(2. * NC * WC6I(Cqq3I, p, r, s, t) + 2. * NC * WC6I(Cqq3I, s, t, p, r)
-                            + WC6I(Cqq1I, p, t, s, r) + WC6I(Cqq1I, s, r, p, t)
-                            - WC6I(Cqq3I, p, t, s, r) - WC6I(Cqq3I, s, r, p, t))* (yddydR[t][s] + yudyuR[t][s])
-                            )
-                            - 2. * (WC7R(Clq3R, s, t, p, r) * yedyeI[t][s] + WC7I(Clq3I, s, t, p, r) * yedyeR[t][s]);
-                }
-            }
-            //Necessary since RGE 2 and RGE 3 use different indices.
-            r = WC2I_indices[i][0];
-            s = WC2I_indices[i][1];
-            //RGE 3
-            f[c] += ONE_THIRD * g22 * WC2I(CHq3I, r, s) - 6. * g22 * WC2I(CHq3I, r, s);
-            for (w = 0; w < NG; w ++) {
-                f[c] += TWO_THIRDS * g22 * WC7I(Clq3I, w, w, r, s)
-                        + ONE_THIRD * g22 *
-                        (WC6I(Cqq1I, r, w, w, s) + WC6I(Cqq1I, w, s, r, w))
-                        + ONE_THIRD * g22 *
-                        (2. * NC * WC6I(Cqq3I, r, s, w, w) - WC6I(Cqq3I, r, w, w, s)
-                        - WC6I(Cqq3I, w, s, r, w) + 2. * NC * WC6I(Cqq3I, w, w, r, s));
-            }
-            f[c] *= loop_factor;
-            c ++;
-        }
-
-
-        //CHuR
-        for (i = 0; i < DWC2R; i ++) {
-            p = WC2R_indices[i][0];
-            r = WC2R_indices[i][1];
-            //RGE 2
-            f[c] = - guR[p][r]*(CHBOX + CHD) + 2. * gammaH * WC2R(CHuR, p, r);
-            for (t = 0; t < NG; t ++) {
-                f[c] += 4. * (guR[p][t] * WC2R(CHuR, t, r) - guI[p][t] * WC2I(CHuI, t, r))
-                        + 4. * (WC2R(CHuR, p, t) * guR[t][r] - WC2I(CHuI, p, t) * guI[t][r])
-                        +(yuyddR[p][t] * WC1(CHudR, r, t) + yuyddI[p][t] * WC1(CHudI, r, t))
-                        +(WC1(CHudR, p, t) * ydyudR[t][r] - WC1(CHudI, p, t) * ydyudI[t][r])
-                        ;
-                for (s = 0; s < NG; s ++) {
-                    f[c] += - 2. * ((yuR[p][s] * WC2R(CHq1R, s, t) - yuI[p][s] * WC2I(CHq1I, s, t)) * yudagR[t][r]
-                            -(yuI[p][s] * WC2R(CHq1R, s, t) + yuR[p][s] * WC2I(CHq1I, s, t)) * yudagI[t][r])
-                            - 2. * (
-                            (NC * WC6R(CuuR, p, r, s, t) + NC * WC6R(CuuR, s, t, p, r)
-                            + WC6R(CuuR, p, t, s, r) + WC6R(CuuR, s, r, p, t)) * guR[t][s]
-                            -(NC * WC6I(CuuI, p, r, s, t) + NC * WC6I(CuuI, s, t, p, r)
-                            + WC6I(CuuI, p, t, s, r) + WC6I(CuuI, s, r, p, t)) * guI[t][s])
-                            + 2. * (WC7R(CeuR, s, t, p, r) * geR[t][s] - WC7I(CeuI, s, t, p, r) * geI[t][s])
-                            - 2. * (WC7R(CluR, s, t, p, r) * yedyeR[t][s] - WC7I(CluI, s, t, p, r) * yedyeI[t][s])
-                            + 2. * NC * (WC7R(Cud1R, p, r, s, t) * gdR[t][s] - WC7I(Cud1I, p, r, s, t) * gdI[t][s])
-                            - 2. * NC * (WC7R(Cqu1R, s, t, p, r)*(yddydR[t][s] - yudyuR[t][s])
-                            - WC7I(Cqu1I, s, t, p, r)*(yddydI[t][s] - yudyuI[t][s]));
-                }
-            }
-
-            //Necessary since RGE 2 and RGE 3 use different indices.
-            r = WC2R_indices[i][0];
-            s = WC2R_indices[i][1];
-            //RGE 3
-            f[c] += 0.5 * xiB * g12 * delta[r][s] * Yu
-                    + FOUR_THIRDS * g12 * Yh2 * WC2R(CHuR, r, s);
-            for (w = 0; w < NG; w ++) {
-                f[c] += FOUR_THIRDS * g12 * YhYe * WC7R(CeuR, w, w, r, s)
-                        + EIGHT_THIRDS * g12 * YhYl * WC7R(CluR, w, w, r, s)
-                        + EIGHT_THIRDS * g12 * NC * YhYq * WC7R(Cqu1R, w, w, r, s)
-                        + FOUR_THIRDS * g12 * NC * YhYd * WC7R(Cud1R, r, s, w, w)
-                        + FOUR_THIRDS * g12 * YhYu * (
-                        NC * WC6R(CuuR, r, s, w, w) + WC6R(CuuR, r, w, w, s)
-                        + WC6R(CuuR, w, s, r, w) + NC * WC6R(CuuR, w, w, r, s));
-
-            }
-            f[c] *= loop_factor;
-            c ++;
-        }
-        //CHuI
-        for (i = 0; i < DWC2I; i ++) {
-            p = WC2I_indices[i][0];
-            r = WC2I_indices[i][1];
-            //RGE 2
-            f[c] = - guI[p][r]*(CHBOX + CHD) + 2. * gammaH * WC2I(CHuI, p, r);
-            for (t = 0; t < NG; t ++) {
-                f[c] += 4. * (guI[p][t] * WC2R(CHuR, t, r) + guR[p][t] * WC2I(CHuI, t, r))
-                        + 4. * (WC2R(CHuR, p, t) * guI[t][r] + WC2I(CHuI, p, t) * guR[t][r])
-                        +(yuyddI[p][t] * WC1(CHudR, r, t) - yuyddR[p][t] * WC1(CHudI, r, t))
-                        +(WC1(CHudR, p, t) * ydyudI[t][r] + WC1(CHudI, p, t) * ydyudR[t][r])
-                        ;
-                for (s = 0; s < NG; s ++) {
-                    f[c] += - 2. * ((yuR[p][s] * WC2R(CHq1R, s, t) - yuI[p][s] * WC2I(CHq1I, s, t)) * yudagI[t][r]
-                            +(yuI[p][s] * WC2R(CHq1R, s, t) + yuR[p][s] * WC2I(CHq1I, s, t)) * yudagR[t][r])
-                            - 2. * (
-                            (NC * WC6R(CuuR, p, r, s, t) + NC * WC6R(CuuR, s, t, p, r)
-                            + WC6R(CuuR, p, t, s, r) + WC6R(CuuR, s, r, p, t)) * guI[t][s]
-                            +(NC * WC6I(CuuI, p, r, s, t) + NC * WC6I(CuuI, s, t, p, r)
-                            + WC6I(CuuI, p, t, s, r) + WC6I(CuuI, s, r, p, t)) * guR[t][s])
-                            + 2. * (WC7R(CeuR, s, t, p, r) * geI[t][s] + WC7I(CeuI, s, t, p, r) * geR[t][s])
-                            - 2. * (WC7R(CluR, s, t, p, r) * yedyeI[t][s] + WC7I(CluI, s, t, p, r) * yedyeR[t][s])
-                            + 2. * NC * (WC7R(Cud1R, p, r, s, t) * gdI[t][s] + WC7I(Cud1I, p, r, s, t) * gdR[t][s])
-                            - 2. * NC * (WC7R(Cqu1R, s, t, p, r)*(yddydI[t][s] - yudyuI[t][s])
-                            + WC7I(Cqu1I, s, t, p, r)*(yddydR[t][s] - yudyuR[t][s]));
-                }
-            }
-            //Necessary since RGE 2 and RGE 3 use different indices.
-            r = WC2I_indices[i][0];
-            s = WC2I_indices[i][1];
-            //RGE 3
-            f[c] += FOUR_THIRDS * g12 * Yh2 * WC2I(CHuI, r, s);
-            for (w = 0; w < NG; w ++) {
-                f[c] += FOUR_THIRDS * g12 * YhYe * WC7I(CeuI, w, w, r, s)
-                        + EIGHT_THIRDS * g12 * YhYl * WC7I(CluI, w, w, r, s)
-                        + EIGHT_THIRDS * g12 * NC * YhYq * WC7I(Cqu1I, w, w, r, s)
-                        + FOUR_THIRDS * g12 * NC * YhYd * WC7I(Cud1I, r, s, w, w)
-                        + FOUR_THIRDS * g12 * YhYu * (
-                        NC * WC6I(CuuI, r, s, w, w) + WC6I(CuuI, r, w, w, s)
-                        + WC6I(CuuI, w, s, r, w) + NC * WC6I(CuuI, w, w, r, s));
-
-            }
-            f[c] *= loop_factor;
-            c ++;
-        }
-
-
-
-
-        //CHdR
-        for (i = 0; i < DWC2R; i ++) {
-            p = WC2R_indices[i][0];
-            r = WC2R_indices[i][1];
-            //RGE 2
-            f[c] = gdR[p][r]*(CHBOX + CHD) + 2. * gammaH * WC2R(CHdR, p, r);
-            for (t = 0; t < NG; t ++) {
-                f[c] += 4. * (gdR[p][t] * WC2R(CHdR, t, r) - gdI[p][t] * WC2I(CHdI, t, r))
-                        + 4. * (WC2R(CHdR, p, t) * gdR[t][r] - WC2I(CHdI, p, t) * gdI[t][r])
-                        -(ydyudR[p][t] * WC1(CHudR, t, r) - ydyudI[p][t] * WC1(CHudI, t, r))
-                        -(WC1(CHudR, t, p) * yuyddR[t][r] + WC1(CHudI, t, p) * yuyddI[t][r]);
-                for (s = 0; s < NG; s ++) {
-                    f[c] += - 2. * ((ydR[p][s] * WC2R(CHq1R, s, t) - ydI[p][s] * WC2I(CHq1I, s, t)) * yddagR[t][r]
-                            -(ydR[p][s] * WC2I(CHq1I, s, t) + ydI[p][s] * WC2R(CHq1R, s, t)) * yddagI[t][r])
-                            + 2. * (
-                            (NC * WC6R(CddR, p, r, s, t) + NC * WC6R(CddR, s, t, p, r)
-                            + WC6R(CddR, p, t, s, r) + WC6R(CddR, s, r, p, t)) * gdR[t][s]
-                            -(NC * WC6I(CddI, p, r, s, t) + NC * WC6I(CddI, s, t, p, r)
-                            + WC6I(CddI, p, t, s, r) + WC6I(CddI, s, r, p, t)) * gdI[t][s]
-                            )
-                            + 2. * (WC7R(CedR, s, t, p, r) * geR[t][s] - WC7I(CedI, s, t, p, r) * geI[t][s])
-                            - 2. * (WC7R(CldR, s, t, p, r) * yedyeR[t][s] - WC7I(CldI, s, t, p, r) * yedyeI[t][s])
-                            - 2. * NC * (WC7R(Cud1R, s, t, p, r) * guR[t][s] - WC7I(Cud1I, s, t, p, r) * guI[t][s])
-                            - 2. * NC * (WC7R(Cqd1R, s, t, p, r)*(yddydR[t][s] - yudyuR[t][s])
-                            - WC7I(Cqd1I, s, t, p, r)*(yddydI[t][s] - yudyuI[t][s]))
-                            ;
-                }
-            }
-            //Necessary since RGE 2 and RGE 3 use different indices.
-            r = WC2R_indices[i][0];
-            s = WC2R_indices[i][1];
-            //RGE 3
-            f[c] += 0.5 * xiB * g12 * delta[r][s] * Yd
-                    + FOUR_THIRDS * g12 * Yh2 * WC2R(CHdR, r, s);
-            for (w = 0; w < NG; w ++) {
-                f[c] += FOUR_THIRDS * g12 * YhYd * (
-                        NC * WC6R(CddR, r, s, w, w) + WC6R(CddR, r, w, w, s)
-                        + WC6R(CddR, w, s, r, w) + NC * WC6R(CddR, w, w, r, s))
-                        + FOUR_THIRDS * g12 * YhYe * WC7R(CedR, w, w, r, s)
-                        + EIGHT_THIRDS * g12 * YhYl * WC7R(CldR, w, w, r, s)
-                        + EIGHT_THIRDS * g12 * NC * YhYq * WC7R(Cqd1R, w, w, r, s)
-                        + FOUR_THIRDS * g12 * NC * YhYu * WC7R(Cud1R, w, w, r, s);
-            }
-            f[c] *= loop_factor;
-            c ++;
-        }
-
-        //CHdI  
-        for (i = 0; i < DWC2I; i ++) {
-            p = WC2I_indices[i][0];
-            r = WC2I_indices[i][1];
-            //RGE 2
-            f[c] = gdI[p][r]*(CHBOX + CHD) + 2. * gammaH * WC2I(CHdI, p, r);
-            for (t = 0; t < NG; t ++) {
-                f[c] += 4. * (gdI[p][t] * WC2R(CHdR, t, r) + gdR[p][t] * WC2I(CHdI, t, r))
-                        + 4. * (WC2R(CHdR, p, t) * gdI[t][r] + WC2I(CHdI, p, t) * gdR[t][r])
-                        -(ydyudI[p][t] * WC1(CHudR, t, r) + ydyudR[p][t] * WC1(CHudI, t, r))
-                        -(WC1(CHudR, t, p) * yuyddI[t][r] - WC1(CHudI, t, p) * yuyddR[t][r]);
-                for (s = 0; s < NG; s ++) {
-                    f[c] += - 2. * ((ydR[p][s] * WC2R(CHq1R, s, t) - ydI[p][s] * WC2I(CHq1I, s, t)) * yddagI[t][r]
-                            +(ydR[p][s] * WC2I(CHq1I, s, t) + ydI[p][s] * WC2R(CHq1R, s, t)) * yddagR[t][r])
-                            + 2. * (
-                            (NC * WC6R(CddR, p, r, s, t) + NC * WC6R(CddR, s, t, p, r)
-                            + WC6R(CddR, p, t, s, r) + WC6R(CddR, s, r, p, t)) * gdI[t][s]
-                            +(NC * WC6I(CddI, p, r, s, t) + NC * WC6I(CddI, s, t, p, r)
-                            + WC6I(CddI, p, t, s, r) + WC6I(CddI, s, r, p, t)) * gdR[t][s]
-                            )
-                            + 2. * (WC7R(CedR, s, t, p, r) * geI[t][s] + WC7I(CedI, s, t, p, r) * geR[t][s])
-                            - 2. * (WC7R(CldR, s, t, p, r) * yedyeI[t][s] + WC7I(CldI, s, t, p, r) * yedyeR[t][s])
-                            - 2. * NC * (WC7R(Cud1R, s, t, p, r) * guI[t][s] + WC7I(Cud1I, s, t, p, r) * guR[t][s])
-                            - 2. * NC * (WC7R(Cqd1R, s, t, p, r)*(yddydI[t][s] - yudyuI[t][s])
-                            + WC7I(Cqd1I, s, t, p, r)*(yddydR[t][s] - yudyuR[t][s]))
-                            ;
-                }
-            }
-            //Necessary since RGE 2 and RGE 3 use different indices.
-            r = WC2I_indices[i][0];
-            s = WC2I_indices[i][1];
-            //RGE 3
-            f[c] += FOUR_THIRDS * g12 * Yh2 * WC2I(CHdI, r, s);
-            for (w = 0; w < NG; w ++) {
-                f[c] += FOUR_THIRDS * g12 * YhYd * (
-                        NC * WC6I(CddI, r, s, w, w) + WC6I(CddI, r, w, w, s)
-                        + WC6I(CddI, w, s, r, w) + NC * WC6I(CddI, w, w, r, s))
-                        + FOUR_THIRDS * g12 * YhYe * WC7I(CedI, w, w, r, s)
-                        + EIGHT_THIRDS * g12 * YhYl * WC7I(CldI, w, w, r, s)
-                        + EIGHT_THIRDS * g12 * NC * YhYq * WC7I(Cqd1I, w, w, r, s)
-                        + FOUR_THIRDS * g12 * NC * YhYu * WC7I(Cud1I, w, w, r, s);
-            }
-            f[c] *= loop_factor;
-            c ++;
-        }
-
-        for (p = 0; p < NG; p ++) {
-            for (r = 0; r < NG; r ++) {
-                //CHudR
-                f[c] = yuyddR[p][r]*(2. * CHBOX - CHD) + 2. * gammaH * WC1(CHudR, p, r);
-                for (t = 0; t < NG; t ++) {
-                    f[c] += - 2. * (yuyddR[p][t] * WC2R(CHdR, t, r) - yuyddI[p][t] * WC2I(CHdI, t, r))
-                            + 2. * (WC2R(CHuR, p, t) * yuyddR[t][r] - WC2I(CHuI, p, t) * yuyddI[t][r])
-                            + 3. * (guR[p][t] * WC1(CHudR, t, r) - guI[p][t] * WC1(CHudI, t, r))
-                            + 3. * (WC1(CHudR, p, t) * gdR[t][r] - WC1(CHudI, p, t) * gdI[t][r])
-                            ;
-                    for (s = 0; s < NG; s ++) {
-                        f[c] += 4. * (
-                                (WC7R(Cud1R, p, t, s, r) + cF3 * WC7R(Cud8R, p, t, s, r)) * yuyddR[t][s]
-                                -(WC7I(Cud1I, p, t, s, r) + cF3 * WC7I(Cud8I, p, t, s, r)) * yuyddI[t][s]
-                                );
-                    }
-                }
-                //RGE 3 
-                f[c] += - 3. * g12 * (Yu - Yd)*(Yu - Yd) * WC1(CHudR, p, r);
-
-                f[c] *= loop_factor;
-
-                //CHudI
-                f[c + DF] = yuyddI[p][r]*(2. * CHBOX - CHD) + 2. * gammaH * WC1(CHudI, p, r);
-                for (t = 0; t < NG; t ++) {
-                    f[c + DF] += - 2. * (yuyddI[p][t] * WC2R(CHdR, t, r) + yuyddR[p][t] * WC2I(CHdI, t, r))
-                            + 2. * (WC2R(CHuR, p, t) * yuyddI[t][r] + WC2I(CHuI, p, t) * yuyddR[t][r])
-                            + 3. * (guI[p][t] * WC1(CHudR, t, r) + guR[p][t] * WC1(CHudI, t, r))
-                            + 3. * (WC1(CHudR, p, t) * gdI[t][r] + WC1(CHudI, p, t) * gdR[t][r])
-                            ;
-                    for (s = 0; s < NG; s ++) {
-                        f[c + DF] += 4. * (
-                                (WC7R(Cud1R, p, t, s, r) + cF3 * WC7R(Cud8R, p, t, s, r)) * yuyddI[t][s]
-                                +(WC7I(Cud1I, p, t, s, r) + cF3 * WC7I(Cud8I, p, t, s, r)) * yuyddR[t][s]
-                                );
-                    }
-                }
-                //RGE 3 
-                f[c + DF] += - 3. * g12 * (Yu - Yd)*(Yu - Yd) * WC1(CHudI, p, r);
-
-
-                f[c + DF] *= loop_factor;
-                c ++;
-            }
-        }
-        c += DF;
-
-    }
-    //----------------------RGE SMEFT class 8_LLLL----------------------
-    //CllR
-    for (d = 0; d < DWC6R; d ++) {
-        p = WC6R_indices[d][0];
-        r = WC6R_indices[d][1];
-        s = WC6R_indices[d][2];
-        t = WC6R_indices[d][3];
-
-        f[c] = - 0.5 * (yedyeR[p][r] * WC2R(CHl1R, s, t) - yedyeI[p][r] * WC2I(CHl1I, s, t))
-                - 0.5 * (yedyeR[s][t] * WC2R(CHl1R, p, r) - yedyeI[s][t] * WC2I(CHl1I, p, r))
-                + 0.5 * (yedyeR[p][r] * WC2R(CHl3R, s, t) - yedyeI[p][r] * WC2I(CHl3I, s, t))
-                + 0.5 * (yedyeR[s][t] * WC2R(CHl3R, p, r) - yedyeI[s][t] * WC2I(CHl3I, p, r))
-                -(yedyeR[s][r] * WC2R(CHl3R, p, t) - yedyeI[s][r] * WC2I(CHl3I, p, t))
-                -(yedyeR[p][t] * WC2R(CHl3R, s, r) - yedyeI[p][t] * WC2I(CHl3I, s, r))//RGE 2
-                + TWO_THIRDS * g12 * YhYl * (WC2R(CHl1R, s, t) * delta[p][r] + WC2R(CHl1R, p, r) * delta[s][t])
-                - ONE_SIXTH * g22 * (WC2R(CHl3R, s, t) * delta[p][r] + WC2R(CHl3R, p, r) * delta[s][t])
-                + ONE_THIRD * g22 * (WC2R(CHl3R, s, r) * delta[p][t] + WC2R(CHl3R, p, t) * delta[r][s])
-                + 6. * g22 * WC6R(CllR, p, t, s, r) - 3. * (g22 - 4. * Yl2 * g12) * WC6R(CllR, p, r, s, t)
-                //RGE 3
-                ;
-        for (v = 0; v < NG; v ++) {
-            w = v; //Necessary since RGE 3 uses w as summed index
-            f[c] += (glR[p][v] * WC6R(CllR, v, r, s, t) - glI[p][v] * WC6I(CllI, v, r, s, t))
-                    +(glR[s][v] * WC6R(CllR, p, r, v, t) - glI[s][v] * WC6I(CllI, p, r, v, t))
-                    +(WC6R(CllR, p, v, s, t) * glR[v][r] - WC6I(CllI, p, v, s, t) * glI[v][r])
-                    +(WC6R(CllR, p, r, s, v) * glR[v][t] - WC6I(CllI, p, r, s, v) * glI[v][t])
-                    //RGE 2
-                    + FOUR_THIRDS * g12 * Yl2 * (
-                    WC6R(CllR, p, r, w, w) * delta[s][t] + WC6R(CllR, s, t, w, w) * delta[p][r]
-                    + WC6R(CllR, w, w, s, t) * delta[p][r] + WC6R(CllR, w, w, p, r) * delta[s][t])
-                    + TWO_THIRDS * g12 * Yl2 * (
-                    WC6R(CllR, p, w, w, r) * delta[s][t] + WC6R(CllR, s, w, w, t) * delta[p][r]
-                    + WC6R(CllR, w, r, p, w) * delta[s][t] + WC6R(CllR, w, t, s, w) * delta[p][r])
-                    - ONE_SIXTH * g22 * (
-                    WC6R(CllR, p, w, w, r) * delta[s][t] + WC6R(CllR, s, w, w, t) * delta[p][r]
-                    + WC6R(CllR, p, w, w, r) * delta[s][t] + WC6R(CllR, w, t, s, w) * delta[p][r])
-                    + ONE_THIRD * g22 * (
-                    WC6R(CllR, s, w, w, r) * delta[p][t] + WC6R(CllR, p, w, w, t) * delta[r][s]
-                    + WC6R(CllR, w, r, s, w) * delta[p][t] + WC6R(CllR, w, t, p, w) * delta[r][s])
-                    + FOUR_THIRDS * g12 * NC * YlYq * (
-                    WC7R(Clq1R, p, r, w, w) * delta[s][t] + WC7R(Clq1R, s, t, w, w) * delta[p][r])
-                    + ONE_THIRD * g22 * NC *
-                    (- WC7R(Clq3R, p, r, w, w) * delta[s][t] - WC7R(Clq3R, s, t, w, w) * delta[p][r]
-                    + 2. * WC7R(Clq3R, s, r, w, w) * delta[p][t] + 2. * WC7R(Clq3R, p, t, w, w) * delta[r][s])
-                    + TWO_THIRDS * g12 * NC * YuYl * (
-                    WC7R(CluR, p, r, w, w) * delta[s][t] + WC7R(CluR, s, t, w, w) * delta[p][r])
-                    + TWO_THIRDS * g12 * NC * YdYl * (
-                    WC7R(CldR, p, r, w, w) * delta[s][t] + WC7R(CldR, s, t, w, w) * delta[p][r])
-                    + TWO_THIRDS * g12 * YeYl * (
-                    WC7R(CleR, p, r, w, w) * delta[s][t] + WC7R(CleR, s, t, w, w) * delta[p][r]);
-            //RGE 3
-            for (w = 0; w < NG; w ++) {
-                f[c] += - 0.5 * (
-                        + (yedagR[s][v] * yeR[w][t] - yedagI[s][v] * yeI[w][t]) * WC7R(CleR, p, r, v, w)
-                        -(yedagR[s][v] * yeI[w][t] + yedagI[s][v] * yeR[w][t]) * WC7I(CleI, p, r, v, w))
-                        - 0.5 * ((yedagR[p][v] * yeR[w][r] - yedagI[p][v] * yeI[w][r]) * WC7R(CleR, s, t, v, w)
-                        -(yedagR[p][v] * yeI[w][r] + yedagI[p][v] * yeR[w][r]) * WC7I(CleI, s, t, v, w))
-                        //RGE 2
-                        ;
-            }
-        }
-
-        f[c] *= loop_factor;
-        c ++;
-    }
-    //CllI
-    for (d = 0; d < DWC6I; d ++) {
-        p = WC6I_indices[d][0];
-        r = WC6I_indices[d][1];
-        s = WC6I_indices[d][2];
-        t = WC6I_indices[d][3];
-
-        f[c] = - 0.5 * (yedyeI[p][r] * WC2R(CHl1R, s, t) + yedyeR[p][r] * WC2I(CHl1I, s, t))
-                - 0.5 * (yedyeI[s][t] * WC2R(CHl1R, p, r) + yedyeR[s][t] * WC2I(CHl1I, p, r))
-                + 0.5 * (yedyeI[p][r] * WC2R(CHl3R, s, t) + yedyeR[p][r] * WC2I(CHl3I, s, t))
-                + 0.5 * (yedyeI[s][t] * WC2R(CHl3R, p, r) + yedyeR[s][t] * WC2I(CHl3I, p, r))
-                -(yedyeI[s][r] * WC2R(CHl3R, p, t) + yedyeR[s][r] * WC2I(CHl3I, p, t))
-                -(yedyeI[p][t] * WC2R(CHl3R, s, r) + yedyeR[p][t] * WC2I(CHl3I, s, r))//RGE 2
-                + TWO_THIRDS * g12 * YhYl * (WC2I(CHl1I, s, t) * delta[p][r] + WC2I(CHl1I, p, r) * delta[s][t])
-                - ONE_SIXTH * g22 * (WC2I(CHl3I, s, t) * delta[p][r] + WC2I(CHl3I, p, r) * delta[s][t])
-                + ONE_THIRD * g22 * (WC2I(CHl3I, s, r) * delta[p][t] + WC2I(CHl3I, p, t) * delta[r][s])
-                + 6. * g22 * WC6I(CllI, p, t, s, r) - 3. * (g22 - 4. * Yl2 * g12) * WC6I(CllI, p, r, s, t)
-                //RGE 3
-                ;
-        for (v = 0; v < NG; v ++) {
-            w = v; //Necessary since RGE 3 uses w as summed index
-            f[c] += (glI[p][v] * WC6R(CllR, v, r, s, t) + glR[p][v] * WC6I(CllI, v, r, s, t))
-                    +(glI[s][v] * WC6R(CllR, p, r, v, t) + glR[s][v] * WC6I(CllI, p, r, v, t))
-                    +(WC6R(CllR, p, v, s, t) * glI[v][r] + WC6I(CllI, p, v, s, t) * glR[v][r])
-                    +(WC6R(CllR, p, r, s, v) * glI[v][t] + WC6I(CllI, p, r, s, v) * glR[v][t])
-                    //RGE 2
-                    + FOUR_THIRDS * g12 * Yl2 * (
-                    WC6I(CllI, p, r, w, w) * delta[s][t] + WC6I(CllI, s, t, w, w) * delta[p][r]
-                    + WC6I(CllI, w, w, s, t) * delta[p][r] + WC6I(CllI, w, w, p, r) * delta[s][t])
-                    + TWO_THIRDS * g12 * Yl2 * (
-                    WC6I(CllI, p, w, w, r) * delta[s][t] + WC6I(CllI, s, w, w, t) * delta[p][r]
-                    + WC6I(CllI, w, r, p, w) * delta[s][t] + WC6I(CllI, w, t, s, w) * delta[p][r])
-                    - ONE_SIXTH * g22 * (
-                    WC6I(CllI, p, w, w, r) * delta[s][t] + WC6I(CllI, s, w, w, t) * delta[p][r]
-                    + WC6I(CllI, p, w, w, r) * delta[s][t] + WC6I(CllI, w, t, s, w) * delta[p][r])
-                    + ONE_THIRD * g22 * (
-                    WC6I(CllI, s, w, w, r) * delta[p][t] + WC6I(CllI, p, w, w, t) * delta[r][s]
-                    + WC6I(CllI, w, r, s, w) * delta[p][t] + WC6I(CllI, w, t, p, w) * delta[r][s])
-                    + FOUR_THIRDS * g12 * NC * YlYq * (
-                    WC7I(Clq1I, p, r, w, w) * delta[s][t] + WC7I(Clq1I, s, t, w, w) * delta[p][r])
-                    + ONE_THIRD * g22 * NC *
-                    (- WC7I(Clq3I, p, r, w, w) * delta[s][t] - WC7I(Clq3I, s, t, w, w) * delta[p][r]
-                    + 2. * WC7I(Clq3I, s, r, w, w) * delta[p][t] + 2. * WC7I(Clq3I, p, t, w, w) * delta[r][s])
-                    + TWO_THIRDS * g12 * NC * YuYl * (
-                    WC7I(CluI, p, r, w, w) * delta[s][t] + WC7I(CluI, s, t, w, w) * delta[p][r])
-                    + TWO_THIRDS * g12 * NC * YdYl * (
-                    WC7I(CldI, p, r, w, w) * delta[s][t] + WC7I(CldI, s, t, w, w) * delta[p][r])
-                    + TWO_THIRDS * g12 * YeYl * (
-                    WC7I(CleI, p, r, w, w) * delta[s][t] + WC7I(CleI, s, t, w, w) * delta[p][r]);
-            //RGE 3
-            for (w = 0; w < NG; w ++) {
-                f[c] += - 0.5 * ((yedagR[s][v] * yeR[w][t] - yedagI[s][v] * yeI[w][t]) * WC7I(CleI, p, r, v, w)
-                        +(yedagR[s][v] * yeI[w][t] + yedagI[s][v] * yeR[w][t]) * WC7R(CleR, p, r, v, w))
-                        - 0.5 * ((yedagR[p][v] * yeR[w][r] - yedagI[p][v] * yeI[w][r]) * WC7I(CleI, s, t, v, w)
-                        +(yedagR[p][v] * yeI[w][r] + yedagI[p][v] * yeR[w][r]) * WC7R(CleR, s, t, v, w))
-                        //RGE 2
-                        ;
-
-            }
-        }
-
-        f[c] *= loop_factor;
-        c ++;
-    }
-    //Cqq1R
-    for (d = 0; d < DWC6R; d ++) {
-        p = WC6R_indices[d][0];
-        r = WC6R_indices[d][1];
-        s = WC6R_indices[d][2];
-        t = WC6R_indices[d][3];
-        f[c] = 0.5 * ((yudyuR[p][r] - yddydR[p][r]) * WC2R(CHq1R, s, t)
-                -(yudyuI[p][r] - yddydI[p][r]) * WC2I(CHq1I, s, t))
-                + 0.5 * ((yudyuR[s][t] - yddydR[s][t]) * WC2R(CHq1R, p, r)
-                -(yudyuI[s][t] - yddydI[s][t]) * WC2I(CHq1I, p, r))//RGE 2
-                + TWO_THIRDS * g12 * YhYq * (WC2R(CHq1R, s, t) * delta[p][r] + WC2R(CHq1R, p, r) * delta[s][t])
-                + 3. * g32 * WC6R(Cqq1R, p, t, s, r) + 9. * g32 * WC6R(Cqq3R, p, t, s, r)
-                + 9. * g22 * WC6R(Cqq3R, p, r, s, t)
-                -(6. / NC)*(g32 - 2. * NC * Yq2 * g12) * WC6R(Cqq1R, p, r, s, t)//RGE 3
-                ;
-        for (v = 0; v < NG; v ++) {
-            w = v; //Necessary since RGE 3 uses w as summed index
-            f[c] += (gqR[p][v] * WC6R(Cqq1R, v, r, s, t) - gqI[p][v] * WC6I(Cqq1I, v, r, s, t))
-                    +(gqR[s][v] * WC6R(Cqq1R, p, r, v, t) - gqI[s][v] * WC6I(Cqq1I, p, r, v, t))
-                    +(WC6R(Cqq1R, p, v, s, t) * gqR[v][r] - WC6I(Cqq1I, p, v, s, t) * gqI[v][r])
-                    +(WC6R(Cqq1R, p, r, s, v) * gqR[v][t] - WC6I(Cqq1I, p, r, s, v) * gqI[v][t])
-                    //RGE 2
-                    + FOUR_THIRDS * g12 * YlYq * (WC7R(Clq1R, w, w, s, t) * delta[p][r]
-                    + WC7R(Clq1R, w, w, p, r) * delta[s][t])
-                    + FOUR_THIRDS * g12 * Yq2 * NC * (
-                    WC6R(Cqq1R, p, r, w, w) * delta[s][t] + WC6R(Cqq1R, s, t, w, w) * delta[p][r]
-                    + WC6R(Cqq1R, w, w, s, t) * delta[p][r] + WC6R(Cqq1R, w, w, p, r) * delta[s][t])
-                    + TWO_THIRDS * g12 * Yq2 * (
-                    WC6R(Cqq1R, p, w, w, r) * delta[s][t] + WC6R(Cqq1R, s, w, w, t) * delta[p][r]
-                    + WC6R(Cqq1R, w, r, p, w) * delta[s][t] + WC6R(Cqq1R, w, t, s, w) * delta[p][r])
-                    + ONE_SIXTH * g32 * (
-                    WC6R(Cqq1R, s, w, w, r) * delta[p][t] + WC6R(Cqq1R, p, w, w, t) * delta[r][s]
-                    + WC6R(Cqq1R, w, r, s, w) * delta[p][t] + WC6R(Cqq1R, w, t, p, w) * delta[r][s])
-                    - g32 * (ONE_THIRD / NC)*(
-                    WC6R(Cqq1R, p, w, w, r) * delta[s][t] + WC6R(Cqq1R, s, w, w, t) * delta[p][r]
-                    + WC6R(Cqq1R, w, r, p, w) * delta[s][t] + WC6R(Cqq1R, w, t, s, w) * delta[p][r])
-                    + 2. * g12 * Yq2 * (
-                    WC6R(Cqq3R, p, w, w, r) * delta[s][t] + WC6R(Cqq3R, s, w, w, t) * delta[p][r]
-                    + WC6R(Cqq3R, w, r, p, w) * delta[s][t] + WC6R(Cqq3R, w, t, s, w) * delta[p][r])
-                    + 0.5 * g32 * (
-                    WC6R(Cqq3R, s, w, w, r) * delta[p][t] + WC6R(Cqq3R, p, w, w, t) * delta[r][s]
-                    + WC6R(Cqq3R, w, r, s, w) * delta[p][t] + WC6R(Cqq3R, w, t, p, w) * delta[r][s])
-                    -(1. / NC) * g32 * (
-                    WC6R(Cqq3R, p, w, w, r) * delta[s][t] + WC6R(Cqq3R, s, w, w, t) * delta[p][r]
-                    + WC6R(Cqq3R, w, r, p, w) * delta[s][t] + WC6R(Cqq3R, w, t, s, w) * delta[p][r])
-                    + TWO_THIRDS * g12 * NC * YuYq *
-                    (WC7R(Cqu1R, p, r, w, w) * delta[s][t] + WC7R(Cqu1R, s, t, w, w) * delta[p][r])
-                    + TWO_THIRDS * g12 * NC * YdYq *
-                    (WC7R(Cqd1R, p, r, w, w) * delta[s][t] + WC7R(Cqd1R, s, t, w, w) * delta[p][r])
-                    +(g32 / 12.)*(
-                    WC7R(Cqu8R, s, r, w, w) * delta[p][t] + WC7R(Cqu8R, p, t, w, w) * delta[r][s]
-                    -(2. / NC) * WC7R(Cqu8R, p, r, w, w) * delta[s][t]-(2. / NC) * WC7R(Cqu8R, s, t, w, w) * delta[p][r])
-                    +(g32 / 12.)*(
-                    WC7R(Cqd8R, s, r, w, w) * delta[p][t] + WC7R(Cqd8R, p, t, w, w) * delta[r][s]
-                    -(2. / NC) * WC7R(Cqd8R, p, r, w, w) * delta[s][t]-(2. / NC) * WC7R(Cqd8R, s, t, w, w) * delta[p][r])
-                    + TWO_THIRDS * g12 * YeYq *
-                    (WC7R(CqeR, p, r, w, w) * delta[s][t] + WC7R(CqeR, s, t, w, w) * delta[p][r])
-                    ; //RGE 3
-            for (w = 0; w < NG; w ++) {
-                f[c] += + (0.25 / NC)*(
-                        (yudagR[p][v] * yuR[w][r] - yudagI[p][v] * yuI[w][r]) * WC7R(Cqu8R, s, t, v, w)
-                        -(yudagR[p][v] * yuI[w][r] + yudagI[p][v] * yuR[w][r]) * WC7I(Cqu8I, s, t, v, w)
-                        +(yudagR[s][v] * yuR[w][t] - yudagI[s][v] * yuI[w][t]) * WC7R(Cqu8R, p, r, v, w)
-                        -(yudagR[s][v] * yuI[w][t] + yudagI[s][v] * yuR[w][t]) * WC7I(Cqu8I, p, r, v, w))
-                        +(0.25 / NC)*(
-                        (yddagR[p][v] * ydR[w][r] - yddagI[p][v] * ydI[w][r]) * WC7R(Cqd8R, s, t, v, w)
-                        -(yddagR[p][v] * ydI[w][r] + yddagI[p][v] * ydR[w][r]) * WC7I(Cqd8I, s, t, v, w)
-                        +(yddagR[s][v] * ydR[w][t] - yddagI[s][v] * ydI[w][t]) * WC7R(Cqd8R, p, r, v, w)
-                        -(yddagR[s][v] * ydI[w][t] + yddagI[s][v] * ydR[w][t]) * WC7I(Cqd8I, p, r, v, w))
-
-                        - 0.125 * (
-                        (yudagR[p][v] * yuR[w][t] - yudagI[p][v] * yuI[w][t]) * WC7R(Cqu8R, s, r, v, w)
-                        -(yudagR[p][v] * yuI[w][t] + yudagI[p][v] * yuR[w][t]) * WC7I(Cqu8I, s, r, v, w)
-                        +(yudagR[s][v] * yuR[w][r] - yudagI[s][v] * yuI[w][r]) * WC7R(Cqu8R, p, t, v, w)
-                        -(yudagR[s][v] * yuI[w][r] + yudagI[s][v] * yuR[w][r]) * WC7I(Cqu8I, p, t, v, w))
-                        - 0.125 * (
-                        (yddagR[p][v] * ydR[w][t] - yddagI[p][v] * ydI[w][t]) * WC7R(Cqd8R, s, r, v, w)
-                        -(yddagR[p][v] * ydI[w][t] + yddagI[p][v] * ydR[w][t]) * WC7I(Cqd8I, s, r, v, w)
-                        +(yddagR[s][v] * ydR[w][r] - yddagI[s][v] * ydI[w][r]) * WC7R(Cqd8R, p, t, v, w)
-                        -(yddagR[s][v] * ydI[w][r] + yddagI[s][v] * ydR[w][r]) * WC7I(Cqd8I, p, t, v, w))
-
-                        +(0.0625 / NC) *(
-                        (ydR[w][t] * yuR[v][r] - ydI[w][t] * yuI[v][r]) * WC5(Cquqd8R, p, v, s, w)
-                        -(ydI[w][t] * yuR[v][r] + ydR[w][t] * yuI[v][r]) * WC5(Cquqd8I, p, v, s, w)
-                        +(ydR[w][r] * yuR[v][t] - ydI[w][r] * yuI[v][t]) * WC5(Cquqd8R, s, v, p, w)
-                        -(ydI[w][r] * yuR[v][t] + ydR[w][r] * yuI[v][t]) * WC5(Cquqd8I, s, v, p, w))
-                        +(0.0625 / NC) *(
-                        (yddagR[s][w] * yudagR[p][v] - yddagI[s][w] * yudagI[p][v]) * WC5(Cquqd8R, r, v, t, w)
-                        +(yddagI[s][w] * yudagR[p][v] + yddagR[s][w] * yudagI[p][v]) * WC5(Cquqd8I, r, v, t, w)
-                        +(yddagR[p][w] * yudagR[s][v] - yddagI[p][w] * yudagI[s][v]) * WC5(Cquqd8R, t, v, r, w)
-                        +(yddagI[p][w] * yudagR[s][v] + yddagR[p][w] * yudagI[s][v]) * WC5(Cquqd8I, t, v, r, w))
-
-                        + 0.0625 * (
-                        (ydR[w][t] * yuR[v][r] - ydI[w][t] * yuI[v][r]) * WC5(Cquqd8R, s, v, p, w)
-                        -(ydI[w][t] * yuR[v][r] + ydR[w][t] * yuI[v][r]) * WC5(Cquqd8I, s, v, p, w)
-                        +(ydR[w][r] * yuR[v][t] - ydI[w][r] * yuI[v][t]) * WC5(Cquqd8R, p, v, s, w)
-                        -(ydI[w][r] * yuR[v][t] + ydR[w][r] * yuI[v][t]) * WC5(Cquqd8I, p, v, s, w))
-                        + 0.0625 * (
-                        (yddagR[s][w] * yudagR[p][v] - yddagI[s][w] * yudagI[p][v]) * WC5(Cquqd8R, t, v, r, w)
-                        +(yddagI[s][w] * yudagR[p][v] + yddagR[s][w] * yudagI[p][v]) * WC5(Cquqd8I, t, v, r, w)
-                        +(yddagR[p][w] * yudagR[s][v] - yddagI[p][w] * yudagI[s][v]) * WC5(Cquqd8R, r, v, t, w)
-                        +(yddagI[p][w] * yudagR[s][v] + yddagR[p][w] * yudagI[s][v]) * WC5(Cquqd8I, r, v, t, w))
-
-                        - 0.5 * ((yudagR[p][v] * yuR[w][r] - yudagI[p][v] * yuI[w][r]) * WC7R(Cqu1R, s, t, v, w)
-                        -(yudagI[p][v] * yuR[w][r] + yudagR[p][v] * yuI[w][r]) * WC7I(Cqu1I, s, t, v, w))
-                        - 0.5 * ((yddagR[p][v] * ydR[w][r] - yddagI[p][v] * ydI[w][r]) * WC7R(Cqd1R, s, t, v, w)
-                        -(yddagI[p][v] * ydR[w][r] + yddagR[p][v] * ydI[w][r]) * WC7I(Cqd1I, s, t, v, w))
-                        - 0.5 * ((yudagR[s][v] * yuR[w][t] - yudagI[s][v] * yuI[w][t]) * WC7R(Cqu1R, p, r, v, w)
-                        -(yudagI[s][v] * yuR[w][t] + yudagR[s][v] * yuI[w][t]) * WC7I(Cqu1I, p, r, v, w))
-                        - 0.5 * ((yddagR[s][v] * ydR[w][t] - yddagI[s][v] * ydI[w][t]) * WC7R(Cqd1R, p, r, v, w)
-                        -(yddagI[s][v] * ydR[w][t] + yddagR[s][v] * ydI[w][t]) * WC7I(Cqd1I, p, r, v, w))
-
-                        - 0.125 * ((ydR[w][t] * yuR[v][r] - ydI[w][t] * yuI[v][r]) * WC5(Cquqd1R, p, v, s, w)
-                        -(ydI[w][t] * yuR[v][r] + ydR[w][t] * yuI[v][r]) * WC5(Cquqd1I, p, v, s, w))
-                        - 0.125 * ((yddagR[s][w] * yudagR[p][v] - yddagI[s][w] * yudagI[p][v]) * WC5(Cquqd1R, r, v, t, w)
-                        +(yddagI[s][w] * yudagR[p][v] + yddagR[s][w] * yudagI[p][v]) * WC5(Cquqd1I, r, v, t, w))
-                        - 0.125 * ((ydR[w][r] * yuR[v][t] - ydI[w][r] * yuI[v][t]) * WC5(Cquqd1R, s, v, p, w)
-                        -(ydI[w][r] * yuR[v][t] + ydR[w][r] * yuI[v][t]) * WC5(Cquqd1I, s, v, p, w))
-                        - 0.125 * ((yddagR[p][w] * yudagR[s][v] - yddagI[p][w] * yudagI[s][v]) * WC5(Cquqd1R, t, v, r, w)
-                        +(yddagI[p][w] * yudagR[s][v] + yddagR[p][w] * yudagI[s][v]) * WC5(Cquqd1I, t, v, r, w))
-                        //RGE 2
-                        ;
-            }
-        }
-
-        f[c] *= loop_factor;
-        c ++;
-    }
-
-
-    //Cqq1I
-    for (d = 0; d < DWC6I; d ++) {
-        p = WC6I_indices[d][0];
-        r = WC6I_indices[d][1];
-        s = WC6I_indices[d][2];
-        t = WC6I_indices[d][3];
-        f[c] = 0.5 * ((yudyuI[p][r] - yddydI[p][r]) * WC2R(CHq1R, s, t)
-                +(yudyuR[p][r] - yddydR[p][r]) * WC2I(CHq1I, s, t))
-                + 0.5 * ((yudyuI[s][t] - yddydI[s][t]) * WC2R(CHq1R, p, r)
-                +(yudyuR[s][t] - yddydR[s][t]) * WC2I(CHq1I, p, r))//RGE 2
-                + TWO_THIRDS * g12 * YhYq * (WC2I(CHq1I, s, t) * delta[p][r] + WC2I(CHq1I, p, r) * delta[s][t])
-                + 3. * g32 * WC6I(Cqq1I, p, t, s, r) + 9. * g32 * WC6I(Cqq3I, p, t, s, r)
-                + 9. * g22 * WC6I(Cqq3I, p, r, s, t)
-                -(6. / NC)*(g32 - 2. * NC * Yq2 * g12) * WC6I(Cqq1I, p, r, s, t)//RGE 3
-                ;
-        for (v = 0; v < NG; v ++) {
-            w = v; //Necessary since RGE 3 uses w as summed index
-            f[c] += (gqI[p][v] * WC6R(Cqq1R, v, r, s, t) + gqR[p][v] * WC6I(Cqq1I, v, r, s, t))
-                    +(gqI[s][v] * WC6R(Cqq1R, p, r, v, t) + gqR[s][v] * WC6I(Cqq1I, p, r, v, t))
-                    +(WC6R(Cqq1R, p, v, s, t) * gqI[v][r] + WC6I(Cqq1I, p, v, s, t) * gqR[v][r])
-                    +(WC6R(Cqq1R, p, r, s, v) * gqI[v][t] + WC6I(Cqq1I, p, r, s, v) * gqR[v][t]) //RGE 2
-                    //RGE 2
-                    + FOUR_THIRDS * g12 * YlYq * (WC7I(Clq1I, w, w, s, t) * delta[p][r]
-                    + WC7I(Clq1I, w, w, p, r) * delta[s][t])
-                    + FOUR_THIRDS * g12 * Yq2 * NC * (
-                    WC6I(Cqq1I, p, r, w, w) * delta[s][t] + WC6I(Cqq1I, s, t, w, w) * delta[p][r]
-                    + WC6I(Cqq1I, w, w, s, t) * delta[p][r] + WC6I(Cqq1I, w, w, p, r) * delta[s][t])
-                    + TWO_THIRDS * g12 * Yq2 * (
-                    WC6I(Cqq1I, p, w, w, r) * delta[s][t] + WC6I(Cqq1I, s, w, w, t) * delta[p][r]
-                    + WC6I(Cqq1I, w, r, p, w) * delta[s][t] + WC6I(Cqq1I, w, t, s, w) * delta[p][r])
-                    + ONE_SIXTH * g32 * (
-                    WC6I(Cqq1I, s, w, w, r) * delta[p][t] + WC6I(Cqq1I, p, w, w, t) * delta[r][s]
-                    + WC6I(Cqq1I, w, r, s, w) * delta[p][t] + WC6I(Cqq1I, w, t, p, w) * delta[r][s])
-                    - g32 * (ONE_THIRD / NC)*(
-                    WC6I(Cqq1I, p, w, w, r) * delta[s][t] + WC6I(Cqq1I, s, w, w, t) * delta[p][r]
-                    + WC6I(Cqq1I, w, r, p, w) * delta[s][t] + WC6I(Cqq1I, w, t, s, w) * delta[p][r])
-                    + 2. * g12 * Yq2 * (
-                    WC6I(Cqq3I, p, w, w, r) * delta[s][t] + WC6I(Cqq3I, s, w, w, t) * delta[p][r]
-                    + WC6I(Cqq3I, w, r, p, w) * delta[s][t] + WC6I(Cqq3I, w, t, s, w) * delta[p][r])
-                    + 0.5 * g32 * (
-                    WC6I(Cqq3I, s, w, w, r) * delta[p][t] + WC6I(Cqq3I, p, w, w, t) * delta[r][s]
-                    + WC6I(Cqq3I, w, r, s, w) * delta[p][t] + WC6I(Cqq3I, w, t, p, w) * delta[r][s])
-                    -(1. / NC) * g32 * (
-                    WC6I(Cqq3I, p, w, w, r) * delta[s][t] + WC6I(Cqq3I, s, w, w, t) * delta[p][r]
-                    + WC6I(Cqq3I, w, r, p, w) * delta[s][t] + WC6I(Cqq3I, w, t, s, w) * delta[p][r])
-                    + TWO_THIRDS * g12 * NC * YuYq *
-                    (WC7I(Cqu1I, p, r, w, w) * delta[s][t] + WC7I(Cqu1I, s, t, w, w) * delta[p][r])
-                    + TWO_THIRDS * g12 * NC * YdYq *
-                    (WC7I(Cqd1I, p, r, w, w) * delta[s][t] + WC7I(Cqd1I, s, t, w, w) * delta[p][r])
-                    +(g32 / 12.)*(
-                    WC7I(Cqu8I, s, r, w, w) * delta[p][t] + WC7I(Cqu8I, p, t, w, w) * delta[r][s]
-                    -(2. / NC) * WC7I(Cqu8I, p, r, w, w) * delta[s][t]-(2. / NC) * WC7I(Cqu8I, s, t, w, w) * delta[p][r])
-                    +(g32 / 12.)*(
-                    WC7I(Cqd8I, s, r, w, w) * delta[p][t] + WC7I(Cqd8I, p, t, w, w) * delta[r][s]
-                    -(2. / NC) * WC7I(Cqd8I, p, r, w, w) * delta[s][t]-(2. / NC) * WC7I(Cqd8I, s, t, w, w) * delta[p][r])
-                    + TWO_THIRDS * g12 * YeYq *
-                    (WC7I(CqeI, p, r, w, w) * delta[s][t] + WC7I(CqeI, s, t, w, w) * delta[p][r])
-                    ; //RGE 3
-            for (w = 0; w < NG; w ++) {
-                f[c] += + (0.25 / NC)*(
-                        (yudagR[p][v] * yuR[w][r] - yudagI[p][v] * yuI[w][r]) * WC7I(Cqu8I, s, t, v, w)
-                        +(yudagR[p][v] * yuI[w][r] + yudagI[p][v] * yuR[w][r]) * WC7R(Cqu8R, s, t, v, w)
-                        +(yudagR[s][v] * yuR[w][t] - yudagI[s][v] * yuI[w][t]) * WC7I(Cqu8I, p, r, v, w)
-                        +(yudagR[s][v] * yuI[w][t] + yudagI[s][v] * yuR[w][t]) * WC7R(Cqu8R, p, r, v, w))
-                        +(0.25 / NC)*(
-                        (yddagR[p][v] * ydR[w][r] - yddagI[p][v] * ydI[w][r]) * WC7I(Cqd8I, s, t, v, w)
-                        +(yddagR[p][v] * ydI[w][r] + yddagI[p][v] * ydR[w][r]) * WC7R(Cqd8R, s, t, v, w)
-                        +(yddagR[s][v] * ydR[w][t] - yddagI[s][v] * ydI[w][t]) * WC7I(Cqd8I, p, r, v, w)
-                        +(yddagR[s][v] * ydI[w][t] + yddagI[s][v] * ydR[w][t]) * WC7R(Cqd8R, p, r, v, w))
-
-                        - 0.125 * (
-                        (yudagR[p][v] * yuR[w][t] - yudagI[p][v] * yuI[w][t]) * WC7I(Cqu8I, s, r, v, w)
-                        +(yudagR[p][v] * yuI[w][t] + yudagI[p][v] * yuR[w][t]) * WC7R(Cqu8R, s, r, v, w)
-                        +(yudagR[s][v] * yuR[w][r] - yudagI[s][v] * yuI[w][r]) * WC7I(Cqu8I, p, t, v, w)
-                        +(yudagR[s][v] * yuI[w][r] + yudagI[s][v] * yuR[w][r]) * WC7R(Cqu8R, p, t, v, w))
-                        - 0.125 * (
-                        (yddagR[p][v] * ydR[w][t] - yddagI[p][v] * ydI[w][t]) * WC7I(Cqd8I, s, r, v, w)
-                        +(yddagR[p][v] * ydI[w][t] + yddagI[p][v] * ydR[w][t]) * WC7R(Cqd8R, s, r, v, w)
-                        +(yddagR[s][v] * ydR[w][r] - yddagI[s][v] * ydI[w][r]) * WC7I(Cqd8I, p, t, v, w)
-                        +(yddagR[s][v] * ydI[w][r] + yddagI[s][v] * ydR[w][r]) * WC7R(Cqd8R, p, t, v, w))
-
-                        +(0.0625 / NC) *(
-                        (ydR[w][t] * yuR[v][r] - ydI[w][t] * yuI[v][r]) * WC5(Cquqd8I, p, v, s, w)
-                        +(ydI[w][t] * yuR[v][r] + ydR[w][t] * yuI[v][r]) * WC5(Cquqd8R, p, v, s, w)
-                        +(ydR[w][r] * yuR[v][t] - ydI[w][r] * yuI[v][t]) * WC5(Cquqd8I, s, v, p, w)
-                        +(ydI[w][r] * yuR[v][t] + ydR[w][r] * yuI[v][t]) * WC5(Cquqd8R, s, v, p, w))
-                        +(0.0625 / NC) *(
-                        - (yddagR[s][w] * yudagR[p][v] - yddagI[s][w] * yudagI[p][v]) * WC5(Cquqd8I, r, v, t, w)
-                        +(yddagI[s][w] * yudagR[p][v] + yddagR[s][w] * yudagI[p][v]) * WC5(Cquqd8R, r, v, t, w)
-                        -(yddagR[p][w] * yudagR[s][v] - yddagI[p][w] * yudagI[s][v]) * WC5(Cquqd8I, t, v, r, w)
-                        +(yddagI[p][w] * yudagR[s][v] + yddagR[p][w] * yudagI[s][v]) * WC5(Cquqd8R, t, v, r, w))
-
-                        + 0.0625 * (
-                        (ydR[w][t] * yuR[v][r] - ydI[w][t] * yuI[v][r]) * WC5(Cquqd8I, s, v, p, w)
-                        +(ydI[w][t] * yuR[v][r] + ydR[w][t] * yuI[v][r]) * WC5(Cquqd8R, s, v, p, w)
-                        +(ydR[w][r] * yuR[v][t] - ydI[w][r] * yuI[v][t]) * WC5(Cquqd8I, p, v, s, w)
-                        +(ydI[w][r] * yuR[v][t] + ydR[w][r] * yuI[v][t]) * WC5(Cquqd8R, p, v, s, w))
-                        + 0.0625 * (
-                        - (yddagR[s][w] * yudagR[p][v] - yddagI[s][w] * yudagI[p][v]) * WC5(Cquqd8I, t, v, r, w)
-                        +(yddagI[s][w] * yudagR[p][v] + yddagR[s][w] * yudagI[p][v]) * WC5(Cquqd8R, t, v, r, w)
-                        -(yddagR[p][w] * yudagR[s][v] - yddagI[p][w] * yudagI[s][v]) * WC5(Cquqd8I, r, v, t, w)
-                        +(yddagI[p][w] * yudagR[s][v] + yddagR[p][w] * yudagI[s][v]) * WC5(Cquqd8R, r, v, t, w))
-
-                        - 0.5 * ((yudagR[p][v] * yuR[w][r] - yudagI[p][v] * yuI[w][r]) * WC7I(Cqu1I, s, t, v, w)
-                        +(yudagI[p][v] * yuR[w][r] + yudagR[p][v] * yuI[w][r]) * WC7R(Cqu1R, s, t, v, w))
-                        - 0.5 * ((yddagR[p][v] * ydR[w][r] - yddagI[p][v] * ydI[w][r]) * WC7I(Cqd1I, s, t, v, w)
-                        +(yddagI[p][v] * ydR[w][r] + yddagR[p][v] * ydI[w][r]) * WC7R(Cqd1R, s, t, v, w))
-                        - 0.5 * ((yudagR[s][v] * yuR[w][t] - yudagI[s][v] * yuI[w][t]) * WC7I(Cqu1I, p, r, v, w)
-                        +(yudagI[s][v] * yuR[w][t] + yudagR[s][v] * yuI[w][t]) * WC7R(Cqu1R, p, r, v, w))
-                        - 0.5 * ((yddagR[s][v] * ydR[w][t] - yddagI[s][v] * ydI[w][t]) * WC7I(Cqd1I, p, r, v, w)
-                        +(yddagI[s][v] * ydR[w][t] + yddagR[s][v] * ydI[w][t]) * WC7R(Cqd1R, p, r, v, w))
-
-                        - 0.125 * ((ydR[w][t] * yuR[v][r] - ydI[w][t] * yuI[v][r]) * WC5(Cquqd1I, p, v, s, w)
-                        +(ydI[w][t] * yuR[v][r] + ydR[w][t] * yuI[v][r]) * WC5(Cquqd1R, p, v, s, w))
-                        - 0.125 * (- (yddagR[s][w] * yudagR[p][v] - yddagI[s][w] * yudagI[p][v]) * WC5(Cquqd1I, r, v, t, w)
-                        +(yddagI[s][w] * yudagR[p][v] + yddagR[s][w] * yudagI[p][v]) * WC5(Cquqd1R, r, v, t, w))
-                        - 0.125 * ((ydR[w][r] * yuR[v][t] - ydI[w][r] * yuI[v][t]) * WC5(Cquqd1I, s, v, p, w)
-                        +(ydI[w][r] * yuR[v][t] + ydR[w][r] * yuI[v][t]) * WC5(Cquqd1R, s, v, p, w))
-                        - 0.125 * (- (yddagR[p][w] * yudagR[s][v] - yddagI[p][w] * yudagI[s][v]) * WC5(Cquqd1I, t, v, r, w)
-                        +(yddagI[p][w] * yudagR[s][v] + yddagR[p][w] * yudagI[s][v]) * WC5(Cquqd1R, t, v, r, w))
-                        ;
-
-            }
-        }
-        f[c] *= loop_factor;
-        c ++;
-    }
-    //Cqq3R
-    for (d = 0; d < DWC6R; d ++) {
-        p = WC6R_indices[d][0];
-        r = WC6R_indices[d][1];
-        s = WC6R_indices[d][2];
-        t = WC6R_indices[d][3];
-        f[c] = - 0.5 * ((yudyuR[p][r] + yddydR[p][r]) * WC2R(CHq3R, s, t)
-                - (yudyuI[p][r] + yddydI[p][r]) * WC2I(CHq3I, s, t))
-                - 0.5 * ((yudyuR[s][t] + yddydR[s][t]) * WC2R(CHq3R, p, r)
-                - (yudyuI[s][t] + yddydI[s][t]) * WC2I(CHq3I, p, r)) //RGE 2
-                + ONE_SIXTH * g22 * (WC2R(CHq3R, s, t) * delta[p][r] + WC2R(CHq3R, p, r) * delta[s][t])
-                - 3. * g32 * WC6R(Cqq3R, p, t, s, r)-(6. / NC) * g32 * WC6R(Cqq3R, p, r, s, t)
-                - 6. * g22 * WC6R(Cqq3R, p, r, s, t) + 12. * Yq2 * g12 * WC6R(Cqq3R, p, r, s, t)
-                + 3. * g32 * WC6R(Cqq1R, p, t, s, r) + 3. * g22 * WC6R(Cqq1R, p, r, s, t) //RGE3
-                ;
-
-
-        for (v = 0; v < NG; v ++) {
-            w = v; //Necessary since RGE 3 uses w as summed index
-
-            f[c] += (gqR[p][v] * WC6R(Cqq3R, v, r, s, t) - gqI[p][v] * WC6I(Cqq3I, v, r, s, t))
-                    + (gqR[s][v] * WC6R(Cqq3R, p, r, v, t) - gqI[s][v] * WC6I(Cqq3I, p, r, v, t))
-                    +(WC6R(Cqq3R, p, v, s, t) * gqR[v][r] - WC6I(Cqq3I, p, v, s, t) * gqI[v][r])
-                    +(WC6R(Cqq3R, p, r, s, v) * gqR[v][t] - WC6I(Cqq3I, p, r, s, v) * gqI[v][t])
-                    //RGE 2
-                    + ONE_THIRD * g22 * (
-                    WC7R(Clq3R, w, w, s, t) * delta[p][r] + WC7R(Clq3R, w, w, p, r) * delta[s][t])
-                    + ONE_SIXTH * g22 * (
-                    + WC6R(Cqq1R, s, w, w, t) * delta[p][r] + WC6R(Cqq1R, w, t, s, w) * delta[p][r]
-                    + WC6R(Cqq1R, p, w, w, r) * delta[s][t] + WC6R(Cqq1R, w, r, p, w) * delta[s][t])
-                    + ONE_SIXTH * g32 * (
-                    WC6R(Cqq1R, p, w, w, t) * delta[r][s] + WC6R(Cqq1R, s, w, w, r) * delta[p][t]
-                    + WC6R(Cqq1R, w, t, p, w) * delta[r][s] + WC6R(Cqq1R, w, r, s, w) * delta[p][t])
-                    + ONE_THIRD * g22 * NC * (
-                    WC6R(Cqq3R, p, r, w, w) * delta[s][t] + WC6R(Cqq3R, s, t, w, w) * delta[p][r]
-                    + WC6R(Cqq3R, w, w, s, t) * delta[p][r] + WC6R(Cqq3R, w, w, p, r) * delta[s][t])
-                    - ONE_SIXTH * g22 * (
-                    WC6R(Cqq3R, p, w, w, r) * delta[s][t] + WC6R(Cqq3R, s, w, w, t) * delta[p][r]
-                    + WC6R(Cqq3R, w, r, p, w) * delta[s][t] + WC6R(Cqq3R, w, t, s, w) * delta[p][r])
-                    + 0.5 * g32 * (
-                    WC6R(Cqq3R, p, w, w, t) * delta[r][s] + WC6R(Cqq3R, s, w, w, r) * delta[p][t]
-                    + WC6R(Cqq3R, w, t, p, w) * delta[r][s] + WC6R(Cqq3R, w, r, s, w) * delta[p][t])
-                    + (1. / 12.) * g32 * (
-                    + WC7R(Cqu8R, p, t, w, w) * delta[r][s] + WC7R(Cqu8R, s, r, w, w) * delta[p][t]
-                    + WC7R(Cqd8R, p, t, w, w) * delta[r][s] + WC7R(Cqd8R, s, r, w, w) * delta[p][t])
-                    //RGE 3
-                    ;
-            for (w = 0; w < NG; w ++) {
-                f[c] += - 0.125 * (
-                        + (yudagR[p][v] * yuR[w][t] - yudagI[p][v] * yuI[w][t]) * WC7R(Cqu8R, s, r, v, w)
-                        -(yudagI[p][v] * yuR[w][t] + yudagR[p][v] * yuI[w][t]) * WC7I(Cqu8I, s, r, v, w)
-                        +(yudagR[s][v] * yuR[w][r] - yudagI[s][v] * yuI[w][r]) * WC7R(Cqu8R, p, t, v, w)
-                        -(yudagI[s][v] * yuR[w][r] + yudagR[s][v] * yuI[w][r]) * WC7I(Cqu8I, p, t, v, w)
-                        )
-                        - 0.125 * (
-                        + (yddagR[p][v] * ydR[w][t] - yddagI[p][v] * ydI[w][t]) * WC7R(Cqd8R, s, r, v, w)
-                        -(yddagI[p][v] * ydR[w][t] + yddagR[p][v] * ydI[w][t]) * WC7I(Cqd8I, s, r, v, w)
-                        +(yddagR[s][v] * ydR[w][r] - yddagI[s][v] * ydI[w][r]) * WC7R(Cqd8R, p, t, v, w)
-                        -(yddagI[s][v] * ydR[w][r] + yddagR[s][v] * ydI[w][r]) * WC7I(Cqd8I, p, t, v, w)
-                        )
-
-                        -(0.0625 / NC)*(
-                        + (ydR[w][t] * yuR[v][r] - ydI[w][t] * yuI[v][r]) * WC5(Cquqd8R, p, v, s, w)
-                        -(ydI[w][t] * yuR[v][r] + ydR[w][t] * yuI[v][r]) * WC5(Cquqd8I, p, v, s, w)
-                        +(ydR[w][r] * yuR[v][t] - ydI[w][r] * yuI[v][t]) * WC5(Cquqd8R, s, v, p, w)
-                        -(ydI[w][r] * yuR[v][t] + ydR[w][r] * yuI[v][t]) * WC5(Cquqd8I, s, v, p, w)
-                        )
-                        -(0.0625 / NC)*(
-                        + (yddagR[s][w] * yudagR[p][v] - yddagI[s][w] * yudagI[p][v]) * WC5(Cquqd8R, r, v, t, w)
-                        +(yddagI[s][w] * yudagR[p][v] + yddagR[s][w] * yudagI[p][v]) * WC5(Cquqd8I, r, v, t, w)
-                        +(yddagR[p][w] * yudagR[s][v] - yddagI[p][w] * yudagI[s][v]) * WC5(Cquqd8R, t, v, r, w)
-                        +(yddagI[p][w] * yudagR[s][v] + yddagR[p][w] * yudagI[s][v]) * WC5(Cquqd8I, t, v, r, w)
-                        )
-
-                        - 0.0625 * (
-                        + (ydR[w][t] * yuR[v][r] - ydI[w][t] * yuI[v][r]) * WC5(Cquqd8R, s, v, p, w)
-                        -(ydI[w][t] * yuR[v][r] + ydR[w][t] * yuI[v][r]) * WC5(Cquqd8I, s, v, p, w)
-                        +(ydR[w][r] * yuR[v][t] - ydI[w][r] * yuI[v][t]) * WC5(Cquqd8R, p, v, s, w)
-                        -(ydI[w][r] * yuR[v][t] + ydR[w][r] * yuI[v][t]) * WC5(Cquqd8I, p, v, s, w)
-                        )
-                        - 0.0625 * (
-                        + (yddagR[s][w] * yudagR[p][v] - yddagI[s][w] * yudagI[p][v]) * WC5(Cquqd8R, t, v, r, w)
-                        +(yddagI[s][w] * yudagR[p][v] + yddagR[s][w] * yudagI[p][v]) * WC5(Cquqd8I, t, v, r, w)
-                        +(yddagR[p][w] * yudagR[s][v] - yddagI[p][w] * yudagI[s][v]) * WC5(Cquqd8R, r, v, t, w)
-                        +(yddagI[p][w] * yudagR[s][v] + yddagR[p][w] * yudagI[s][v]) * WC5(Cquqd8I, r, v, t, w)
-                        )
-
-                        + 0.125 * (
-                        + (ydR[w][t] * yuR[v][r] - ydI[w][t] * yuI[v][r]) * WC5(Cquqd1R, p, v, s, w)
-                        -(ydI[w][t] * yuR[v][r] + ydR[w][t] * yuI[v][r]) * WC5(Cquqd1I, p, v, s, w)
-                        )
-                        + 0.125 * (
-                        + (yddagR[s][w] * yudagR[p][v] - yddagI[s][w] * yudagI[p][v]) * WC5(Cquqd1R, r, v, t, w)
-                        +(yddagI[s][w] * yudagR[p][v] + yddagR[s][w] * yudagI[p][v]) * WC5(Cquqd1I, r, v, t, w)
-                        )
-                        + 0.125 * (
-                        + (ydR[w][r] * yuR[v][t] - ydI[w][r] * yuI[v][t]) * WC5(Cquqd1R, s, v, p, w)
-                        -(ydI[w][r] * yuR[v][t] + ydR[w][r] * yuI[v][t]) * WC5(Cquqd1I, s, v, p, w)
-                        )
-                        + 0.125 * (
-                        + (yddagR[p][w] * yudagR[s][v] - yddagI[p][w] * yudagI[s][v]) * WC5(Cquqd1R, t, v, r, w)
-                        +(yddagI[p][w] * yudagR[s][v] + yddagR[p][w] * yudagI[s][v]) * WC5(Cquqd1I, t, v, r, w)
-                        )
-                        //RGE 2
-                        ;
-            }
-        }
-        f[c] *= loop_factor;
-        c ++;
-
-
-    }
-    //Cqq3I
-    for (d = 0; d < DWC6I; d ++) {
-        p = WC6I_indices[d][0];
-        r = WC6I_indices[d][1];
-        s = WC6I_indices[d][2];
-        t = WC6I_indices[d][3];
-        f[c] = - 0.5 * ((yudyuI[p][r] + yddydI[p][r]) * WC2R(CHq3R, s, t)
-                + (yudyuR[p][r] + yddydR[p][r]) * WC2I(CHq3I, s, t))
-                - 0.5 * ((yudyuI[s][t] + yddydI[s][t]) * WC2R(CHq3R, p, r)
-                + (yudyuR[s][t] + yddydR[s][t]) * WC2I(CHq3I, p, r)) //RGE 2
-                + ONE_SIXTH * g22 * (WC2I(CHq3I, s, t) * delta[p][r] + WC2I(CHq3I, p, r) * delta[s][t])
-                - 3. * g32 * WC6I(Cqq3I, p, t, s, r)-(6. / NC) * g32 * WC6I(Cqq3I, p, r, s, t)
-                - 6. * g22 * WC6I(Cqq3I, p, r, s, t) + 12. * Yq2 * g12 * WC6I(Cqq3I, p, r, s, t)
-                + 3. * g32 * WC6I(Cqq1I, p, t, s, r) + 3. * g22 * WC6I(Cqq1I, p, r, s, t) //RGE3
-                ;
-        for (v = 0; v < NG; v ++) {
-            w = v; //Necessary since RGE 3 uses w as summed index
-            f[c] += (gqI[p][v] * WC6R(Cqq3R, v, r, s, t) + gqR[p][v] * WC6I(Cqq3I, v, r, s, t))
-                    + (gqI[s][v] * WC6R(Cqq3R, p, r, v, t) + gqR[s][v] * WC6I(Cqq3I, p, r, v, t))
-                    +(WC6R(Cqq3R, p, v, s, t) * gqI[v][r] + WC6I(Cqq3I, p, v, s, t) * gqR[v][r])
-                    +(WC6R(Cqq3R, p, r, s, v) * gqI[v][t] + WC6I(Cqq3I, p, r, s, v) * gqR[v][t])
-                    //RGE 2
-                    + ONE_THIRD * g22 * (
-                    WC7I(Clq3I, w, w, s, t) * delta[p][r] + WC7I(Clq3I, w, w, p, r) * delta[s][t])
-                    + ONE_SIXTH * g22 * (
-                    + WC6I(Cqq1I, s, w, w, t) * delta[p][r] + WC6I(Cqq1I, w, t, s, w) * delta[p][r]
-                    + WC6I(Cqq1I, p, w, w, r) * delta[s][t] + WC6I(Cqq1I, w, r, p, w) * delta[s][t])
-                    + ONE_SIXTH * g32 * (
-                    WC6I(Cqq1I, p, w, w, t) * delta[r][s] + WC6I(Cqq1I, s, w, w, r) * delta[p][t]
-                    + WC6I(Cqq1I, w, t, p, w) * delta[r][s] + WC6I(Cqq1I, w, r, s, w) * delta[p][t])
-                    + ONE_THIRD * g22 * NC * (
-                    WC6I(Cqq3I, p, r, w, w) * delta[s][t] + WC6I(Cqq3I, s, t, w, w) * delta[p][r]
-                    + WC6I(Cqq3I, w, w, s, t) * delta[p][r] + WC6I(Cqq3I, w, w, p, r) * delta[s][t])
-                    - ONE_SIXTH * g22 * (
-                    WC6I(Cqq3I, p, w, w, r) * delta[s][t] + WC6I(Cqq3I, s, w, w, t) * delta[p][r]
-                    + WC6I(Cqq3I, w, r, p, w) * delta[s][t] + WC6I(Cqq3I, w, t, s, w) * delta[p][r])
-                    + 0.5 * g32 * (
-                    WC6I(Cqq3I, p, w, w, t) * delta[r][s] + WC6I(Cqq3I, s, w, w, r) * delta[p][t]
-                    + WC6I(Cqq3I, w, t, p, w) * delta[r][s] + WC6I(Cqq3I, w, r, s, w) * delta[p][t])
-                    + (1. / 12.) * g32 * (
-                    + WC7I(Cqu8I, p, t, w, w) * delta[r][s] + WC7I(Cqu8I, s, r, w, w) * delta[p][t]
-                    + WC7I(Cqd8I, p, t, w, w) * delta[r][s] + WC7I(Cqd8I, s, r, w, w) * delta[p][t])
-                    //RGE 3
-                    ;
-
-            for (w = 0; w < NG; w ++) {
-                f[c] += - 0.125 * (
-                        + (yudagR[p][v] * yuR[w][t] - yudagI[p][v] * yuI[w][t]) * WC7I(Cqu8I, s, r, v, w)
-                        +(yudagI[p][v] * yuR[w][t] + yudagR[p][v] * yuI[w][t]) * WC7R(Cqu8R, s, r, v, w)
-                        +(yudagR[s][v] * yuR[w][r] - yudagI[s][v] * yuI[w][r]) * WC7I(Cqu8I, p, t, v, w)
-                        +(yudagI[s][v] * yuR[w][r] + yudagR[s][v] * yuI[w][r]) * WC7R(Cqu8R, p, t, v, w)
-                        )
-                        - 0.125 * (
-                        + (yddagR[p][v] * ydR[w][t] - yddagI[p][v] * ydI[w][t]) * WC7I(Cqd8I, s, r, v, w)
-                        +(yddagI[p][v] * ydR[w][t] + yddagR[p][v] * ydI[w][t]) * WC7R(Cqd8R, s, r, v, w)
-                        +(yddagR[s][v] * ydR[w][r] - yddagI[s][v] * ydI[w][r]) * WC7I(Cqd8I, p, t, v, w)
-                        + (yddagI[s][v] * ydR[w][r] + yddagR[s][v] * ydI[w][r]) * WC7R(Cqd8R, p, t, v, w)
-                        )
-
-                        -(0.0625 / NC)*(
-                        + (ydR[w][t] * yuR[v][r] - ydI[w][t] * yuI[v][r]) * WC5(Cquqd8I, p, v, s, w)
-                        +(ydI[w][t] * yuR[v][r] + ydR[w][t] * yuI[v][r]) * WC5(Cquqd8R, p, v, s, w)
-                        +(ydR[w][r] * yuR[v][t] - ydI[w][r] * yuI[v][t]) * WC5(Cquqd8I, s, v, p, w)
-                        +(ydI[w][r] * yuR[v][t] + ydR[w][r] * yuI[v][t]) * WC5(Cquqd8R, s, v, p, w)
-                        )
-                        -(0.0625 / NC)*(
-                        - (yddagR[s][w] * yudagR[p][v] - yddagI[s][w] * yudagI[p][v]) * WC5(Cquqd8I, r, v, t, w)
-                        +(yddagI[s][w] * yudagR[p][v] + yddagR[s][w] * yudagI[p][v]) * WC5(Cquqd8R, r, v, t, w)
-                        -(yddagR[p][w] * yudagR[s][v] - yddagI[p][w] * yudagI[s][v]) * WC5(Cquqd8I, t, v, r, w)
-                        +(yddagI[p][w] * yudagR[s][v] + yddagR[p][w] * yudagI[s][v]) * WC5(Cquqd8R, t, v, r, w)
-                        )
-
-                        - 0.0625 * (
-                        + (ydR[w][t] * yuR[v][r] - ydI[w][t] * yuI[v][r]) * WC5(Cquqd8I, s, v, p, w)
-                        +(ydI[w][t] * yuR[v][r] + ydR[w][t] * yuI[v][r]) * WC5(Cquqd8R, s, v, p, w)
-                        +(ydR[w][r] * yuR[v][t] - ydI[w][r] * yuI[v][t]) * WC5(Cquqd8I, p, v, s, w)
-                        +(ydI[w][r] * yuR[v][t] + ydR[w][r] * yuI[v][t]) * WC5(Cquqd8R, p, v, s, w)
-                        )
-                        - 0.0625 * (
-                        - (yddagR[s][w] * yudagR[p][v] - yddagI[s][w] * yudagI[p][v]) * WC5(Cquqd8I, t, v, r, w)
-                        +(yddagI[s][w] * yudagR[p][v] + yddagR[s][w] * yudagI[p][v]) * WC5(Cquqd8R, t, v, r, w)
-                        -(yddagR[p][w] * yudagR[s][v] - yddagI[p][w] * yudagI[s][v]) * WC5(Cquqd8I, r, v, t, w)
-                        +(yddagI[p][w] * yudagR[s][v] + yddagR[p][w] * yudagI[s][v]) * WC5(Cquqd8R, r, v, t, w)
-                        )
-
-                        + 0.125 * (
-                        + (ydR[w][t] * yuR[v][r] - ydI[w][t] * yuI[v][r]) * WC5(Cquqd1I, p, v, s, w)
-                        +(ydI[w][t] * yuR[v][r] + ydR[w][t] * yuI[v][r]) * WC5(Cquqd1R, p, v, s, w)
-                        )
-                        + 0.125 * (
-                        - (yddagR[s][w] * yudagR[p][v] - yddagI[s][w] * yudagI[p][v]) * WC5(Cquqd1I, r, v, t, w)
-                        +(yddagI[s][w] * yudagR[p][v] + yddagR[s][w] * yudagI[p][v]) * WC5(Cquqd1R, r, v, t, w)
-                        )
-                        + 0.125 * (
-                        + (ydR[w][r] * yuR[v][t] - ydI[w][r] * yuI[v][t]) * WC5(Cquqd1I, s, v, p, w)
-                        +(ydI[w][r] * yuR[v][t] + ydR[w][r] * yuI[v][t]) * WC5(Cquqd1R, s, v, p, w)
-                        )
-                        + 0.125 * (
-                        - (yddagR[p][w] * yudagR[s][v] - yddagI[p][w] * yudagI[s][v]) * WC5(Cquqd1I, t, v, r, w)
-                        +(yddagI[p][w] * yudagR[s][v] + yddagR[p][w] * yudagI[s][v]) * WC5(Cquqd1R, t, v, r, w)
-                        )
-                        //RGE 2
-                        ;
-            }
-        }
-        f[c] *= loop_factor;
-        c ++;
-    }
-
-    //Clq1R
-    for (d = 0; d < DWC7R; d ++) {
-        p = WC7R_indices[d][0];
-        r = WC7R_indices[d][1];
-        s = WC7R_indices[d][2];
-        t = WC7R_indices[d][3];
-        f[c] =
-                - (yedyeR[p][r] * WC2R(CHq1R, s, t) - yedyeI[p][r] * WC2I(CHq1I, s, t))
-                +(
-                + (yudyuR[s][t] - yddydR[s][t]) * WC2R(CHl1R, p, r)
-                -(yudyuI[s][t] - yddydI[s][t]) * WC2I(CHl1I, p, r))
-                //RGE 2
-                + FOUR_THIRDS * g12 * YhYl * WC2R(CHq1R, s, t) * delta[p][r]
-                + FOUR_THIRDS * g12 * YhYq * WC2R(CHl1R, p, r) * delta[s][t]
-                + 12. * YlYq * g12 * WC7R(Clq1R, p, r, s, t)
-                + 9. * g22 * WC7R(Clq3R, p, r, s, t)
-                ; //RGE 3
-        for (v = 0; v < NG; v ++) {
-            w = v; //Necessary since RGE 3 uses w as summed index
-            f[c] +=
-                    + (glR[p][v] * WC7R(Clq1R, v, r, s, t) - glI[p][v] * WC7I(Clq1I, v, r, s, t))
-                    +(gqR[s][v] * WC7R(Clq1R, p, r, v, t) - gqI[s][v] * WC7I(Clq1I, p, r, v, t))
-                    +(WC7R(Clq1R, p, v, s, t) * glR[v][r] - WC7I(Clq1I, p, v, s, t) * glI[v][r])
-                    +(WC7R(Clq1R, p, r, s, v) * gqR[v][t] - WC7I(Clq1I, p, r, s, v) * gqI[v][t])
-                    //RGE 2
-                    + EIGHT_THIRDS * g12 * YlYq * delta[s][t]*(
-                    + WC6R(CllR, p, r, w, w) + WC6R(CllR, w, w, p, r)
-                    )
-                    + FOUR_THIRDS * g12 * YlYq * delta[s][t]*(
-                    + WC6R(CllR, p, w, w, r) + WC6R(CllR, w, r, p, w)
-                    )
-                    + EIGHT_THIRDS * g12 * NC * Yq2 * WC7R(Clq1R, p, r, w, w) * delta[s][t]
-                    + EIGHT_THIRDS * g12 * Yl2 * WC7R(Clq1R, w, w, s, t) * delta[p][r]
-                    + EIGHT_THIRDS * g12 * NC * YlYq * delta[p][r]*(
-                    + WC6R(Cqq1R, s, t, w, w) + WC6R(Cqq1R, w, w, s, t)
-                    )
-                    + FOUR_THIRDS * g12 * YlYq * delta[p][r]*(
-                    + WC6R(Cqq1R, s, w, w, t) + WC6R(Cqq1R, w, t, s, w)
-                    )
-                    + 4. * g12 * YlYq * delta[p][r]* (
-                    + WC6R(Cqq3R, s, w, w, t) + WC6R(Cqq3R, w, t, s, w)
-                    )
-                    + FOUR_THIRDS * g12 * NC * YuYl * WC7R(Cqu1R, s, t, w, w) * delta[p][r]
-                    + FOUR_THIRDS * g12 * NC * YdYl * WC7R(Cqd1R, s, t, w, w) * delta[p][r]
-                    + FOUR_THIRDS * g12 * YeYl * WC7R(CqeR, s, t, w, w) * delta[p][r]
-                    + FOUR_THIRDS * g12 * NC * YuYq * WC7R(CluR, p, r, w, w) * delta[s][t]
-                    + FOUR_THIRDS * g12 * NC * YdYq * WC7R(CldR, p, r, w, w) * delta[s][t]
-                    + FOUR_THIRDS * g12 * YeYq * WC7R(CleR, p, r, w, w) * delta[s][t]
-
-                    //RGE 3
-                    ;
-            for (w = 0; w < NG; w ++) {
-                f[c] += 0.25 * (
-                        + (yuR[w][t] * yeR[v][r] - yuI[w][t] * yeI[v][r]) * WC5(Clequ1R, p, v, s, w)
-                        -(yuI[w][t] * yeR[v][r] + yuR[w][t] * yeI[v][r]) * WC5(Clequ1I, p, v, s, w)
-                        )
-                        + 0.25 * (
-                        + (yudagR[s][w] * yedagR[p][v] - yudagI[s][w] * yedagI[p][v]) * WC5(Clequ1R, r, v, t, w)
-                        +(yudagI[s][w] * yedagR[p][v] + yudagR[s][w] * yedagI[p][v]) * WC5(Clequ1I, r, v, t, w)
-                        )
-                        -(
-                        + (yudagR[s][v] * yuR[w][t] - yudagI[s][v] * yuI[w][t]) * WC7R(CluR, p, r, v, w)
-                        -(yudagI[s][v] * yuR[w][t] + yudagR[s][v] * yuI[w][t]) * WC7I(CluI, p, r, v, w)
-                        )
-                        -(
-                        + (yddagR[s][v] * ydR[w][t] - yddagI[s][v] * ydI[w][t]) * WC7R(CldR, p, r, v, w)
-                        -(yddagI[s][v] * ydR[w][t] + yddagR[s][v] * ydI[w][t]) * WC7I(CldI, p, r, v, w)
-                        )
-                        -(
-                        + (yedagR[p][v] * yeR[w][r] - yedagI[p][v] * yeI[w][r]) * WC7R(CqeR, s, t, v, w)
-                        -(yedagI[p][v] * yeR[w][r] + yedagR[p][v] * yeI[w][r]) * WC7I(CqeI, s, t, v, w)
-                        )
-                        + 0.25 * (
-                        + (yddagR[s][w] * yeR[v][r] - yddagI[s][w] * yeI[v][r]) * WC5(CledqR, p, v, w, t)
-                        -(yddagI[s][w] * yeR[v][r] + yddagR[s][w] * yeI[v][r]) * WC5(CledqI, p, v, w, t)
-                        +(yedagR[p][v] * ydR[w][t] - yedagI[p][v] * ydI[w][t]) * WC5(CledqR, r, v, w, s)
-                        +(yedagI[p][v] * ydR[w][t] + yedagR[p][v] * ydI[w][t]) * WC5(CledqI, r, v, w, s)
-                        )
-                        - 3. * (
-                        + (yeR[v][r] * yuR[w][t] - yeI[v][r] * yuI[w][t]) * WC5(Clequ3R, p, v, s, w)
-                        -(yeI[v][r] * yuR[w][t] + yeR[v][r] * yuI[w][t]) * WC5(Clequ3I, p, v, s, w)
-                        +(yedagR[p][v] * yudagR[s][w] - yedagI[p][v] * yudagI[s][w]) * WC5(Clequ3R, r, v, t, w)
-                        +(yedagI[p][v] * yudagR[s][w] + yedagR[p][v] * yudagI[s][w]) * WC5(Clequ3I, r, v, t, w)
-                        )
-                        ; //RGE 2
-            }
-        }
-        f[c] *= loop_factor;
-        c ++;
-    }
-
-
-    //Clq1I
-    for (d = 0; d < DWC7I; d ++) {
-        p = WC7I_indices[d][0];
-        r = WC7I_indices[d][1];
-        s = WC7I_indices[d][2];
-        t = WC7I_indices[d][3];
-        f[c] =
-                - (yedyeI[p][r] * WC2R(CHq1R, s, t) + yedyeR[p][r] * WC2I(CHq1I, s, t))
-                +(
-                + (yudyuI[s][t] - yddydI[s][t]) * WC2R(CHl1R, p, r)
-                +(yudyuR[s][t] - yddydR[s][t]) * WC2I(CHl1I, p, r))
-                //RGE 2
-                + FOUR_THIRDS * g12 * YhYl * WC2I(CHq1I, s, t) * delta[p][r]
-                + FOUR_THIRDS * g12 * YhYq * WC2I(CHl1I, p, r) * delta[s][t]
-                + 12. * YlYq * g12 * WC7I(Clq1I, p, r, s, t)
-                + 9. * g22 * WC7I(Clq3I, p, r, s, t)
-                ; //RGE 3
-        for (v = 0; v < NG; v ++) {
-            w = v; //Necessary since RGE 3 uses w as summed index
-            f[c] +=
-                    + (glI[p][v] * WC7R(Clq1R, v, r, s, t) + glR[p][v] * WC7I(Clq1I, v, r, s, t))
-                    +(gqI[s][v] * WC7R(Clq1R, p, r, v, t) + gqR[s][v] * WC7I(Clq1I, p, r, v, t))
-                    +(WC7R(Clq1R, p, v, s, t) * glI[v][r] + WC7I(Clq1I, p, v, s, t) * glR[v][r])
-                    +(WC7R(Clq1R, p, r, s, v) * gqI[v][t] + WC7I(Clq1I, p, r, s, v) * gqR[v][t])
-                    //RGE 2
-                    + EIGHT_THIRDS * g12 * YlYq * delta[s][t]*(
-                    + WC6I(CllI, p, r, w, w) + WC6I(CllI, w, w, p, r)
-                    )
-                    + FOUR_THIRDS * g12 * YlYq * delta[s][t]*(
-                    + WC6I(CllI, p, w, w, r) + WC6I(CllI, w, r, p, w)
-                    )
-                    + EIGHT_THIRDS * g12 * NC * Yq2 * WC7I(Clq1I, p, r, w, w) * delta[s][t]
-                    + EIGHT_THIRDS * g12 * Yl2 * WC7I(Clq1I, w, w, s, t) * delta[p][r]
-                    + EIGHT_THIRDS * g12 * NC * YlYq * delta[p][r]*(
-                    + WC6I(Cqq1I, s, t, w, w) + WC6I(Cqq1I, w, w, s, t)
-                    )
-                    + FOUR_THIRDS * g12 * YlYq * delta[p][r]*(
-                    + WC6I(Cqq1I, s, w, w, t) + WC6I(Cqq1I, w, t, s, w)
-                    )
-                    + 4. * g12 * YlYq * delta[p][r]* (
-                    + WC6I(Cqq3I, s, w, w, t) + WC6I(Cqq3I, w, t, s, w)
-                    )
-                    + FOUR_THIRDS * g12 * NC * YuYl * WC7I(Cqu1I, s, t, w, w) * delta[p][r]
-                    + FOUR_THIRDS * g12 * NC * YdYl * WC7I(Cqd1I, s, t, w, w) * delta[p][r]
-                    + FOUR_THIRDS * g12 * YeYl * WC7I(CqeI, s, t, w, w) * delta[p][r]
-                    + FOUR_THIRDS * g12 * NC * YuYq * WC7I(CluI, p, r, w, w) * delta[s][t]
-                    + FOUR_THIRDS * g12 * NC * YdYq * WC7I(CldI, p, r, w, w) * delta[s][t]
-                    + FOUR_THIRDS * g12 * YeYq * WC7I(CleI, p, r, w, w) * delta[s][t]
-
-                    //RGE 3
-                    ;
-            for (w = 0; w < NG; w ++) {
-                f[c] += 0.25 * (
-                        + (yuR[w][t] * yeR[v][r] - yuI[w][t] * yeI[v][r]) * WC5(Clequ1I, p, v, s, w)
-                        +(yuI[w][t] * yeR[v][r] + yuR[w][t] * yeI[v][r]) * WC5(Clequ1R, p, v, s, w)
-                        )
-                        + 0.25 * (
-                        - (yudagR[s][w] * yedagR[p][v] - yudagI[s][w] * yedagI[p][v]) * WC5(Clequ1I, r, v, t, w)
-                        +(yudagI[s][w] * yedagR[p][v] + yudagR[s][w] * yedagI[p][v]) * WC5(Clequ1R, r, v, t, w)
-                        )
-                        -(
-                        + (yudagR[s][v] * yuR[w][t] - yudagI[s][v] * yuI[w][t]) * WC7I(CluI, p, r, v, w)
-                        +(yudagI[s][v] * yuR[w][t] + yudagR[s][v] * yuI[w][t]) * WC7R(CluR, p, r, v, w)
-                        )
-                        -(
-                        + (yddagR[s][v] * ydR[w][t] - yddagI[s][v] * ydI[w][t]) * WC7I(CldI, p, r, v, w)
-                        +(yddagI[s][v] * ydR[w][t] + yddagR[s][v] * ydI[w][t]) * WC7R(CldR, p, r, v, w)
-                        )
-                        -(
-                        + (yedagR[p][v] * yeR[w][r] - yedagI[p][v] * yeI[w][r]) * WC7I(CqeI, s, t, v, w)
-                        +(yedagI[p][v] * yeR[w][r] + yedagR[p][v] * yeI[w][r]) * WC7R(CqeR, s, t, v, w)
-                        )
-                        + 0.25 * (
-                        + (yddagR[s][w] * yeR[v][r] - yddagI[s][w] * yeI[v][r]) * WC5(CledqI, p, v, w, t)
-                        +(yddagI[s][w] * yeR[v][r] + yddagR[s][w] * yeI[v][r]) * WC5(CledqR, p, v, w, t)
-                        -(yedagR[p][v] * ydR[w][t] - yedagI[p][v] * ydI[w][t]) * WC5(CledqI, r, v, w, s)
-                        +(yedagI[p][v] * ydR[w][t] + yedagR[p][v] * ydI[w][t]) * WC5(CledqR, r, v, w, s)
-                        )
-                        - 3. * (
-                        + (yeR[v][r] * yuR[w][t] - yeI[v][r] * yuI[w][t]) * WC5(Clequ3I, p, v, s, w)
-                        +(yeI[v][r] * yuR[w][t] + yeR[v][r] * yuI[w][t]) * WC5(Clequ3R, p, v, s, w)
-                        -(yedagR[p][v] * yudagR[s][w] - yedagI[p][v] * yudagI[s][w]) * WC5(Clequ3I, r, v, t, w)
-                        +(yedagI[p][v] * yudagR[s][w] + yedagR[p][v] * yudagI[s][w]) * WC5(Clequ3R, r, v, t, w)
-                        )
-                        ; //RGE 2
-            }
-        }
-        f[c] *= loop_factor;
-        c ++;
-    }
-
-
-
-    //Clq3R
-    for (d = 0; d < DWC7R; d ++) {
-        p = WC7R_indices[d][0];
-        r = WC7R_indices[d][1];
-        s = WC7R_indices[d][2];
-        t = WC7R_indices[d][3];
-        f[c] =
-                - (yedyeR[p][r] * WC2R(CHq3R, s, t) - yedyeI[p][r] * WC2I(CHq3I, s, t))
-                -(
-                + (yudyuR[s][t] + yddydR[s][t]) * WC2R(CHl3R, p, r)
-                -(yudyuI[s][t] + yddydI[s][t]) * WC2I(CHl3I, p, r)
-                )
-                //RGE 2
-                + ONE_THIRD * g22 * WC2R(CHq3R, s, t) * delta[p][r]
-                + ONE_THIRD * g22 * WC2R(CHl3R, p, r) * delta[s][t]
-                + 3. * g22 * WC7R(Clq1R, p, r, s, t)
-                - 6. * (g22 - 2. * YlYq * g12) * WC7R(Clq3R, p, r, s, t)
-                ; //RGE 3
-        for (v = 0; v < NG; v ++) {
-            w = v; //Necessary since RGE 3 uses w as summed index
-            f[c] +=
-                    + (glR[p][v] * WC7R(Clq3R, v, r, s, t) - glI[p][v] * WC7I(Clq3I, v, r, s, t))
-                    +(gqR[s][v] * WC7R(Clq3R, p, r, v, t) - gqI[s][v] * WC7I(Clq3I, p, r, v, t))
-                    +(WC7R(Clq3R, p, v, s, t) * glR[v][r] - WC7I(Clq3I, p, v, s, t) * glI[v][r])
-                    +(WC7R(Clq3R, p, r, s, v) * gqR[v][t] - WC7I(Clq3I, p, r, s, v) * gqI[v][t])
-                    //RGE 2
-                    + TWO_THIRDS * g22 * NC * WC7R(Clq3R, p, r, w, w) * delta[s][t]
-                    + TWO_THIRDS * g22 * WC7R(Clq3R, w, w, s, t) * delta[p][r]
-                    + ONE_THIRD * g22 * delta[p][r] * (
-                    + WC6R(Cqq1R, s, w, w, t) + WC6R(Cqq1R, w, t, s, w)
-                    )
-                    + TWO_THIRDS * g22 * NC * delta[p][r]*(
-                    + WC6R(Cqq3R, s, t, w, w) + WC6R(Cqq3R, w, w, s, t)
-                    )
-                    - ONE_THIRD * g22 * delta[p][r]*(
-                    + WC6R(Cqq3R, s, w, w, t) + WC6R(Cqq3R, w, t, s, w)
-                    )
-                    + ONE_THIRD * g22 * delta[s][t]*(
-                    + WC6R(CllR, p, w, w, r) + WC6R(CllR, w, r, p, w)
-                    )
-                    ; //RGE 3
-            for (w = 0; w < NG; w ++) {
-                f[c] +=
-                        - 0.25 * (
-                        + (yuR[w][t] * yeR[v][r] - yuI[w][t] * yeI[v][r]) * WC5(Clequ1R, p, v, s, w)
-                        -(yuI[w][t] * yeR[v][r] + yuR[w][t] * yeI[v][r]) * WC5(Clequ1I, p, v, s, w)
-                        )
-                        - 0.25 * (
-                        + (yudagR[s][w] * yedagR[p][v] - yudagI[s][w] * yedagI[p][v]) * WC5(Clequ1R, r, v, t, w)
-                        +(yudagI[s][w] * yedagR[p][v] + yudagR[s][w] * yedagI[p][v]) * WC5(Clequ1I, r, v, t, w)
-                        )
-                        + 0.25 * (
-                        + (yddagR[s][w] * yeR[v][r] - yddagI[s][w] * yeI[v][r]) * WC5(CledqR, p, v, w, t)
-                        -(yddagI[s][w] * yeR[v][r] + yddagR[s][w] * yeI[v][r]) * WC5(CledqI, p, v, w, t)
-                        +(yedagR[p][v] * ydR[w][t] - yedagI[p][v] * ydI[w][t]) * WC5(CledqR, r, v, w, s)
-                        +(yedagI[p][v] * ydR[w][t] + yedagR[p][v] * ydI[w][t]) * WC5(CledqI, r, v, w, s)
-                        )
-                        + 3. * (
-                        + (yeR[v][r] * yuR[w][t] - yeI[v][r] * yuI[w][t]) * WC5(Clequ3R, p, v, s, w)
-                        -(yeI[v][r] * yuR[w][t] + yeR[v][r] * yuI[w][t]) * WC5(Clequ3I, p, v, s, w)
-                        +(yedagR[p][v] * yudagR[s][w] - yedagI[p][v] * yudagI[s][w]) * WC5(Clequ3R, r, v, t, w)
-                        +(yedagI[p][v] * yudagR[s][w] + yedagR[p][v] * yudagI[s][w]) * WC5(Clequ3I, r, v, t, w)
-                        )
-                        ; //RGE 2
-            }
-        }
-        f[c] *= loop_factor;
-        c ++;
-    }
-
-    //Clq3I
-    for (d = 0; d < DWC7I; d ++) {
-        p = WC7I_indices[d][0];
-        r = WC7I_indices[d][1];
-        s = WC7I_indices[d][2];
-        t = WC7I_indices[d][3];
-        f[c] =
-                - (yedyeI[p][r] * WC2R(CHq3R, s, t) + yedyeR[p][r] * WC2I(CHq3I, s, t))
-                -(
-                + (yudyuI[s][t] + yddydI[s][t]) * WC2R(CHl3R, p, r)
-                +(yudyuR[s][t] + yddydR[s][t]) * WC2I(CHl3I, p, r)
-                )
-                //RGE 2
-                + ONE_THIRD * g22 * WC2I(CHq3I, s, t) * delta[p][r]
-                + ONE_THIRD * g22 * WC2I(CHl3I, p, r) * delta[s][t]
-                + 3. * g22 * WC7I(Clq1I, p, r, s, t)
-                - 6. * (g22 - 2. * YlYq * g12) * WC7I(Clq3I, p, r, s, t)
-                ; //RGE 3
-        for (v = 0; v < NG; v ++) {
-            w = v; //Necessary since RGE 3 uses w as summed index
-            f[c] +=
-                    + (glI[p][v] * WC7R(Clq3R, v, r, s, t) + glR[p][v] * WC7I(Clq3I, v, r, s, t))
-                    +(gqI[s][v] * WC7R(Clq3R, p, r, v, t) + gqR[s][v] * WC7I(Clq3I, p, r, v, t))
-                    +(WC7R(Clq3R, p, v, s, t) * glI[v][r] + WC7I(Clq3I, p, v, s, t) * glR[v][r])
-                    +(WC7R(Clq3R, p, r, s, v) * gqI[v][t] + WC7I(Clq3I, p, r, s, v) * gqR[v][t])
-                    //RGE 2
-                    + TWO_THIRDS * g22 * NC * WC7I(Clq3I, p, r, w, w) * delta[s][t]
-                    + TWO_THIRDS * g22 * WC7I(Clq3I, w, w, s, t) * delta[p][r]
-                    + ONE_THIRD * g22 * delta[p][r] * (
-                    + WC6I(Cqq1I, s, w, w, t) + WC6I(Cqq1I, w, t, s, w)
-                    )
-                    + TWO_THIRDS * g22 * NC * delta[p][r]*(
-                    + WC6I(Cqq3I, s, t, w, w) + WC6I(Cqq3I, w, w, s, t)
-                    )
-                    - ONE_THIRD * g22 * delta[p][r]*(
-                    + WC6I(Cqq3I, s, w, w, t) + WC6I(Cqq3I, w, t, s, w)
-                    )
-                    + ONE_THIRD * g22 * delta[s][t]*(
-                    + WC6I(CllI, p, w, w, r) + WC6I(CllI, w, r, p, w)
-                    )
-                    ; //RGE 3
-            for (w = 0; w < NG; w ++) {
-                f[c] +=
-                        - 0.25 * (
-                        + (yuR[w][t] * yeR[v][r] - yuI[w][t] * yeI[v][r]) * WC5(Clequ1I, p, v, s, w)
-                        +(yuI[w][t] * yeR[v][r] + yuR[w][t] * yeI[v][r]) * WC5(Clequ1R, p, v, s, w)
-                        )
-                        - 0.25 * (
-                        - (yudagR[s][w] * yedagR[p][v] - yudagI[s][w] * yedagI[p][v]) * WC5(Clequ1I, r, v, t, w)
-                        +(yudagI[s][w] * yedagR[p][v] + yudagR[s][w] * yedagI[p][v]) * WC5(Clequ1R, r, v, t, w)
-                        )
-                        + 0.25 * (
-                        + (yddagR[s][w] * yeR[v][r] - yddagI[s][w] * yeI[v][r]) * WC5(CledqI, p, v, w, t)
-                        +(yddagI[s][w] * yeR[v][r] + yddagR[s][w] * yeI[v][r]) * WC5(CledqR, p, v, w, t)
-                        -(yedagR[p][v] * ydR[w][t] - yedagI[p][v] * ydI[w][t]) * WC5(CledqI, r, v, w, s)
-                        +(yedagI[p][v] * ydR[w][t] + yedagR[p][v] * ydI[w][t]) * WC5(CledqR, r, v, w, s)
-                        )
-                        + 3. * (
-                        + (yeR[v][r] * yuR[w][t] - yeI[v][r] * yuI[w][t]) * WC5(Clequ3I, p, v, s, w)
-                        +(yeI[v][r] * yuR[w][t] + yeR[v][r] * yuI[w][t]) * WC5(Clequ3R, p, v, s, w)
-                        -(yedagR[p][v] * yudagR[s][w] - yedagI[p][v] * yudagI[s][w]) * WC5(Clequ3I, r, v, t, w)
-                        +(yedagI[p][v] * yudagR[s][w] + yedagR[p][v] * yudagI[s][w]) * WC5(Clequ3R, r, v, t, w)
-                        )
-                        ; //RGE 2
-            }
-        }
-        f[c] *= loop_factor;
-        c ++;
-    }
-
-
-
-
-    //----------------------RGE SMEFT class 8_RRRR----------------------
-    //CeeR
-    for (d = 0; d < DWC8R; d ++) {
-        double fierz = 0.;
-        for (int sw = 0; sw < 2; sw ++) {
-        p = WC8R_indices[d][0];
-        r = WC8R_indices[d][sw ? 3 : 1];
-        s = WC8R_indices[d][2];
-        t = WC8R_indices[d][sw ? 1 : 3];
-        f[c] = (geR[p][r] * WC2R(CHeR, s, t) - geI[p][r] * WC2I(CHeI, s, t))
-                +(geR[s][t] * WC2R(CHeR, p, r) - geI[s][t] * WC2I(CHeI, p, r)) //RGE 2
-                + TWO_THIRDS * g12 * YhYe * WC2R(CHeR, s, t) * delta[p][r]
-                + TWO_THIRDS * g12 * YhYe * WC2R(CHeR, p, r) * delta[s][t]
-                + 12. * Ye2 * g12 * WC8R(CeeR, p, r, s, t); //RGE 3
-
-        for (v = 0; v < NG; v ++) {
-            w = v; //Necessary since RGE 3 uses w as summed index
-
-            f[c] += + (geR[p][v] * WC8R(CeeR, v, r, s, t) - geI[p][v] * WC8I(CeeI, v, r, s, t))
-                    +(geR[s][v] * WC8R(CeeR, p, r, v, t) - geI[s][v] * WC8I(CeeI, p, r, v, t))
-                    +(WC8R(CeeR, p, v, s, t) * geR[v][r] - WC8I(CeeI, p, v, s, t) * geI[v][r])
-                    +(WC8R(CeeR, p, r, s, v) * geR[v][t] - WC8I(CeeI, p, r, s, v) * geI[v][t])
-                    //RGE 2
-                    + FOUR_THIRDS * g12 * YeYl * (
-                    WC7R(CleR, w, w, p, r) * delta[s][t] + WC7R(CleR, w, w, s, t) * delta[p][r])
-                    + FOUR_THIRDS * g12 * NC * YeYq * (
-                    WC7R(CqeR, w, w, p, r) * delta[s][t] + WC7R(CqeR, w, w, s, t) * delta[p][r])
-                    + TWO_THIRDS * g12 * NC * YuYe * (
-                    WC7R(CeuR, p, r, w, w) * delta[s][t] + WC7R(CeuR, s, t, w, w) * delta[p][r])
-                    + TWO_THIRDS * g12 * NC * YdYe * (
-                    WC7R(CedR, p, r, w, w) * delta[s][t] + WC7R(CedR, s, t, w, w) * delta[p][r])
-
-                    + TWO_THIRDS * g12 * Ye2 * (
-                    + WC8R(CeeR, p, r, w, w) * delta[s][t] + WC8R(CeeR, s, t, w, w) * delta[p][r]
-                    + WC8R(CeeR, w, w, p, r) * delta[s][t] + WC8R(CeeR, w, w, s, t) * delta[p][r]
-                    + WC8R(CeeR, p, w, w, r) * delta[s][t] + WC8R(CeeR, s, w, w, t) * delta[p][r]
-                    + WC8R(CeeR, w, t, s, w) * delta[p][r] + WC8R(CeeR, w, r, p, w) * delta[s][t])
-                    ; //RGE 3
-            for (w = 0; w < NG; w ++) {
-                f[c] += - (
-                        (yedagR[w][r] * yeR[p][v] - yedagI[w][r] * yeI[p][v]) * WC7R(CleR, v, w, s, t)
-                        -(yedagI[w][r] * yeR[p][v] + yedagR[w][r] * yeI[p][v]) * WC7I(CleI, v, w, s, t)
-                        )
-                        -(
-                        (yedagR[w][t] * yeR[s][v] - yedagI[w][t] * yeI[s][v]) * WC7R(CleR, v, w, p, r)
-                        -(yedagI[w][t] * yeR[s][v] + yedagR[w][t] * yeI[s][v]) * WC7I(CleI, v, w, p, r)
-                        )
-                        //RGE 2 
-                        ;
-            }
-        }
-        fierz += 0.5 * f[c];
-        }
-        f[c] = fierz * loop_factor;
-        c ++;
-    }
-    //CeeI
-    for (d = 0; d < DWC8I; d ++) {
-        double fierz = 0.;
-        for (int sw = 0; sw < 2; sw ++) {
-        p = WC8I_indices[d][0];
-        r = WC8I_indices[d][sw ? 3 : 1];
-        s = WC8I_indices[d][2];
-        t = WC8I_indices[d][sw ? 1 : 3];
-
-        f[c] = (geI[p][r] * WC2R(CHeR, s, t) + geR[p][r] * WC2I(CHeI, s, t))
-                +(geI[s][t] * WC2R(CHeR, p, r) + geR[s][t] * WC2I(CHeI, p, r)) //RGE 2
-                + TWO_THIRDS * g12 * YhYe * WC2I(CHeI, s, t) * delta[p][r]
-                + TWO_THIRDS * g12 * YhYe * WC2I(CHeI, p, r) * delta[s][t]
-                + 12. * Ye2 * g12 * WC8I(CeeI, p, r, s, t); //RGE 3
-        for (v = 0; v < NG; v ++) {
-            w = v; //Necessary since RGE 3 uses w as summed index
-
-            f[c] += + (geI[p][v] * WC8R(CeeR, v, r, s, t) + geR[p][v] * WC8I(CeeI, v, r, s, t))
-                    +(geI[s][v] * WC8R(CeeR, p, r, v, t) + geR[s][v] * WC8I(CeeI, p, r, v, t))
-                    +(WC8R(CeeR, p, v, s, t) * geI[v][r] + WC8I(CeeI, p, v, s, t) * geR[v][r])
-                    +(WC8R(CeeR, p, r, s, v) * geI[v][t] + WC8I(CeeI, p, r, s, v) * geR[v][t])
-                    //RGE 2
-                    + FOUR_THIRDS * g12 * YeYl * (
-                    WC7I(CleI, w, w, p, r) * delta[s][t] + WC7I(CleI, w, w, s, t) * delta[p][r])
-                    + FOUR_THIRDS * g12 * NC * YeYq * (
-                    WC7I(CqeI, w, w, p, r) * delta[s][t] + WC7I(CqeI, w, w, s, t) * delta[p][r])
-                    + TWO_THIRDS * g12 * NC * YuYe * (
-                    WC7I(CeuI, p, r, w, w) * delta[s][t] + WC7I(CeuI, s, t, w, w) * delta[p][r])
-                    + TWO_THIRDS * g12 * NC * YdYe * (
-                    WC7I(CedI, p, r, w, w) * delta[s][t] + WC7I(CedI, s, t, w, w) * delta[p][r])
-
-                    + TWO_THIRDS * g12 * Ye2 * (
-                    + WC8I(CeeI, p, r, w, w) * delta[s][t] + WC8I(CeeI, s, t, w, w) * delta[p][r]
-                    + WC8I(CeeI, w, w, p, r) * delta[s][t] + WC8I(CeeI, w, w, s, t) * delta[p][r]
-                    + WC8I(CeeI, p, w, w, r) * delta[s][t] + WC8I(CeeI, s, w, w, t) * delta[p][r]
-                    + WC8I(CeeI, w, t, s, w) * delta[p][r] + WC8I(CeeI, w, r, p, w) * delta[s][t])
-                    ; //RGE 3
-            for (w = 0; w < NG; w ++) {
-                f[c] += - (
-                        (yedagR[w][r] * yeR[p][v] - yedagI[w][r] * yeI[p][v]) * WC7I(CleI, v, w, s, t)
-                        +(yedagI[w][r] * yeR[p][v] + yedagR[w][r] * yeI[p][v]) * WC7R(CleR, v, w, s, t)
-                        )
-                        -(
-                        (yedagR[w][t] * yeR[s][v] - yedagI[w][t] * yeI[s][v]) * WC7I(CleI, v, w, p, r)
-                        +(yedagI[w][t] * yeR[s][v] + yedagR[w][t] * yeI[s][v]) * WC7R(CleR, v, w, p, r)
-                        )
-                        //RGE 2 
-                        ;
-            }
-
-        }
-        fierz += 0.5 * f[c];
-        }
-        f[c] = fierz * loop_factor;
-        c ++;
-    }
-    //CuuR
-    for (d = 0; d < DWC6R; d ++) {
-        p = WC6R_indices[d][0];
-        r = WC6R_indices[d][1];
-        s = WC6R_indices[d][2];
-        t = WC6R_indices[d][3];
-        f[c] = - (guR[p][r] * WC2R(CHuR, s, t) - guI[p][r] * WC2I(CHuI, s, t))
-                -(guR[s][t] * WC2R(CHuR, p, r) - guI[s][t] * WC2I(CHuI, p, r))
-                //RGE 2
-                + TWO_THIRDS * g12 * YhYu *
-                (WC2R(CHuR, s, t) * delta[p][r] + WC2R(CHuR, p, r) * delta[s][t])
-                + 6. * g32 * WC6R(CuuR, p, t, s, r) - 6. * (g32 / NC - 2. * Yu2 * g12) * WC6R(CuuR, p, r, s, t)
-                ; //RGE 3
-        for (v = 0; v < NG; v ++) {
-            w = v; //Necessary since RGE 3 uses w as summed index
-            f[c] += + (guR[p][v] * WC6R(CuuR, v, r, s, t) - guI[p][v] * WC6I(CuuI, v, r, s, t))
-                    +(guR[s][v] * WC6R(CuuR, p, r, v, t) - guI[s][v] * WC6I(CuuI, p, r, v, t))
-                    +(WC6R(CuuR, p, v, s, t) * guR[v][r] - WC6I(CuuI, p, v, s, t) * guI[v][r])
-                    +(WC6R(CuuR, p, r, s, v) * guR[v][t] - WC6I(CuuI, p, r, s, v) * guI[v][t])
-                    //RGE 2
-                    + TWO_THIRDS * g12 * YuYe * (
-                    WC7R(CeuR, w, w, s, t) * delta[p][r] + WC7R(CeuR, w, w, p, r) * delta[s][t])
-                    + FOUR_THIRDS * g12 * YuYl * (
-                    WC7R(CluR, w, w, p, r) * delta[s][t] + WC7R(CluR, w, w, s, t) * delta[p][r])
-                    + FOUR_THIRDS * g12 * NC * YuYq * (
-                    WC7R(Cqu1R, w, w, s, t) * delta[p][r] + WC7R(Cqu1R, w, w, p, r) * delta[s][t])
-                    + ONE_THIRD * g32 * (
-                    WC7R(Cqu8R, w, w, p, t) * delta[r][s] + WC7R(Cqu8R, w, w, s, r) * delta[p][t])
-                    -(ONE_THIRD / NC) * g32 * (
-                    WC7R(Cqu8R, w, w, s, t) * delta[p][r] + WC7R(Cqu8R, w, w, p, r) * delta[s][t])
-                    + TWO_THIRDS * g12 * NC * Yu2 * (
-                    WC6R(CuuR, p, r, w, w) * delta[s][t] + WC6R(CuuR, s, t, w, w) * delta[p][r]
-                    + WC6R(CuuR, w, w, p, r) * delta[s][t] + WC6R(CuuR, w, w, s, t) * delta[p][r])
-                    + TWO_THIRDS * g12 * Yu2 * (
-                    WC6R(CuuR, p, w, w, r) * delta[s][t] + WC6R(CuuR, s, w, w, t) * delta[p][r]
-                    + WC6R(CuuR, w, r, p, w) * delta[s][t] + WC6R(CuuR, w, t, s, w) * delta[p][r])
-                    + ONE_THIRD * g32 * (
-                    WC6R(CuuR, p, w, w, t) * delta[r][s] + WC6R(CuuR, s, w, w, r) * delta[p][t]
-                    + WC6R(CuuR, w, t, p, w) * delta[r][s] + WC6R(CuuR, w, r, s, w) * delta[p][t])
-                    -(ONE_THIRD / NC) * g32 * (
-                    WC6R(CuuR, p, w, w, r) * delta[s][t] + WC6R(CuuR, s, w, w, t) * delta[p][r]
-                    + WC6R(CuuR, w, r, p, w) * delta[s][t] + WC6R(CuuR, w, t, s, w) * delta[p][r])
-                    + TWO_THIRDS * g12 * NC * YuYd * (
-                    WC7R(Cud1R, p, r, w, w) * delta[s][t] + WC7R(Cud1R, s, t, w, w) * delta[p][r])
-                    + ONE_SIXTH * g32 * (
-                    WC7R(Cud8R, p, t, w, w) * delta[r][s] + WC7R(Cud8R, s, r, w, w) * delta[p][t])
-                    -(ONE_SIXTH / NC) * g32 *
-                    (WC7R(Cud8R, p, r, w, w) * delta[s][t] + WC7R(Cud8R, s, t, w, w) * delta[p][r])
-                    ; //RGE 3
-            for (w = 0; w < NG; w ++) {
-                f[c] += - (
-                        + (yudagR[w][r] * yuR[p][v] - yudagI[w][r] * yuI[p][v]) * WC7R(Cqu1R, v, w, s, t)
-                        -(yudagI[w][r] * yuR[p][v] + yudagR[w][r] * yuI[p][v]) * WC7I(Cqu1I, v, w, s, t))
-                        -(
-                        + (yudagR[w][t] * yuR[s][v] - yudagI[w][t] * yuI[s][v]) * WC7R(Cqu1R, v, w, p, r)
-                        -(yudagI[w][t] * yuR[s][v] + yudagR[w][t] * yuI[s][v]) * WC7I(Cqu1I, v, w, p, r))
-
-                        +(0.5 / NC)*(
-                        + (yuR[p][v] * yudagR[w][r] - yuI[p][v] * yudagI[w][r]) * WC7R(Cqu8R, v, w, s, t)
-                        -(yuI[p][v] * yudagR[w][r] + yuR[p][v] * yudagI[w][r]) * WC7I(Cqu8I, v, w, s, t))
-                        +(0.5 / NC)*(
-                        + (yuR[s][v] * yudagR[w][t] - yuI[s][v] * yudagI[w][t]) * WC7R(Cqu8R, v, w, p, r)
-                        -(yuI[s][v] * yudagR[w][t] + yuR[s][v] * yudagI[w][t]) * WC7I(Cqu8I, v, w, p, r))
-
-                        - 0.5 * (
-                        + (yudagR[w][r] * yuR[s][v] - yudagI[w][r] * yuI[s][v]) * WC7R(Cqu8R, v, w, p, t)
-                        -(yudagI[w][r] * yuR[s][v] + yudagR[w][r] * yuI[s][v]) * WC7I(Cqu8I, v, w, p, t))
-                        - 0.5 * (
-                        + (yudagR[w][t] * yuR[p][v] - yudagI[w][t] * yuI[p][v]) * WC7R(Cqu8R, v, w, s, r)
-                        -(yudagI[w][t] * yuR[p][v] + yudagR[w][t] * yuI[p][v]) * WC7I(Cqu8I, v, w, s, r))
-
-                        //RGE 2
-                        ;
-            }
-        }
-
-        f[c] *= loop_factor;
-        c ++;
-    }
-    //CuuI
-    for (d = 0; d < DWC6I; d ++) {
-        p = WC6I_indices[d][0];
-        r = WC6I_indices[d][1];
-        s = WC6I_indices[d][2];
-        t = WC6I_indices[d][3];
-        f[c] = - (guI[p][r] * WC2R(CHuR, s, t) + guR[p][r] * WC2I(CHuI, s, t))
-                -(guI[s][t] * WC2R(CHuR, p, r) + guR[s][t] * WC2I(CHuI, p, r))
-                //RGE 2
-                + TWO_THIRDS * g12 * YhYu *
-                (WC2I(CHuI, s, t) * delta[p][r] + WC2I(CHuI, p, r) * delta[s][t])
-                + 6. * g32 * WC6I(CuuI, p, t, s, r) - 6. * (g32 / NC - 2. * Yu2 * g12) * WC6I(CuuI, p, r, s, t)
-                ; //RGE 3
-        for (v = 0; v < NG; v ++) {
-            w = v; //Necessary since RGE 3 uses w as summed index
-            f[c] += + (guI[p][v] * WC6R(CuuR, v, r, s, t) + guR[p][v] * WC6I(CuuI, v, r, s, t))
-                    +(guI[s][v] * WC6R(CuuR, p, r, v, t) + guR[s][v] * WC6I(CuuI, p, r, v, t))
-                    +(WC6R(CuuR, p, v, s, t) * guI[v][r] + WC6I(CuuI, p, v, s, t) * guR[v][r])
-                    +(WC6R(CuuR, p, r, s, v) * guI[v][t] + WC6I(CuuI, p, r, s, v) * guR[v][t])
-                    //RGE 2
-                    + TWO_THIRDS * g12 * YuYe * (
-                    WC7I(CeuI, w, w, s, t) * delta[p][r] + WC7I(CeuI, w, w, p, r) * delta[s][t])
-                    + FOUR_THIRDS * g12 * YuYl * (
-                    WC7I(CluI, w, w, p, r) * delta[s][t] + WC7I(CluI, w, w, s, t) * delta[p][r])
-                    + FOUR_THIRDS * g12 * NC * YuYq * (
-                    WC7I(Cqu1I, w, w, s, t) * delta[p][r] + WC7I(Cqu1I, w, w, p, r) * delta[s][t])
-                    + ONE_THIRD * g32 * (
-                    WC7I(Cqu8I, w, w, p, t) * delta[r][s] + WC7I(Cqu8I, w, w, s, r) * delta[p][t])
-                    -(ONE_THIRD / NC) * g32 * (
-                    WC7I(Cqu8I, w, w, s, t) * delta[p][r] + WC7I(Cqu8I, w, w, p, r) * delta[s][t])
-                    + TWO_THIRDS * g12 * NC * Yu2 * (
-                    WC6I(CuuI, p, r, w, w) * delta[s][t] + WC6I(CuuI, s, t, w, w) * delta[p][r]
-                    + WC6I(CuuI, w, w, p, r) * delta[s][t] + WC6I(CuuI, w, w, s, t) * delta[p][r])
-                    + TWO_THIRDS * g12 * Yu2 * (
-                    WC6I(CuuI, p, w, w, r) * delta[s][t] + WC6I(CuuI, s, w, w, t) * delta[p][r]
-                    + WC6I(CuuI, w, r, p, w) * delta[s][t] + WC6I(CuuI, w, t, s, w) * delta[p][r])
-                    + ONE_THIRD * g32 * (
-                    WC6I(CuuI, p, w, w, t) * delta[r][s] + WC6I(CuuI, s, w, w, r) * delta[p][t]
-                    + WC6I(CuuI, w, t, p, w) * delta[r][s] + WC6I(CuuI, w, r, s, w) * delta[p][t])
-                    -(ONE_THIRD / NC) * g32 * (
-                    WC6I(CuuI, p, w, w, r) * delta[s][t] + WC6I(CuuI, s, w, w, t) * delta[p][r]
-                    + WC6I(CuuI, w, r, p, w) * delta[s][t] + WC6I(CuuI, w, t, s, w) * delta[p][r])
-                    + TWO_THIRDS * g12 * NC * YuYd * (
-                    WC7I(Cud1I, p, r, w, w) * delta[s][t] + WC7I(Cud1I, s, t, w, w) * delta[p][r])
-                    + ONE_SIXTH * g32 * (
-                    WC7I(Cud8I, p, t, w, w) * delta[r][s] + WC7I(Cud8I, s, r, w, w) * delta[p][t])
-                    -(ONE_SIXTH / NC) * g32 *
-                    (WC7I(Cud8I, p, r, w, w) * delta[s][t] + WC7I(Cud8I, s, t, w, w) * delta[p][r])
-                    ; //RGE 3
-            for (w = 0; w < NG; w ++) {
-                f[c] += - (
-                        + (yudagR[w][r] * yuR[p][v] - yudagI[w][r] * yuI[p][v]) * WC7I(Cqu1I, v, w, s, t)
-                        +(yudagI[w][r] * yuR[p][v] + yudagR[w][r] * yuI[p][v]) * WC7R(Cqu1R, v, w, s, t))
-                        -(
-                        + (yudagR[w][t] * yuR[s][v] - yudagI[w][t] * yuI[s][v]) * WC7I(Cqu1I, v, w, p, r)
-                        +(yudagI[w][t] * yuR[s][v] + yudagR[w][t] * yuI[s][v]) * WC7R(Cqu1R, v, w, p, r))
-
-                        +(0.5 / NC)*(
-                        + (yuR[p][v] * yudagR[w][r] - yuI[p][v] * yudagI[w][r]) * WC7I(Cqu8I, v, w, s, t)
-                        +(yuI[p][v] * yudagR[w][r] + yuR[p][v] * yudagI[w][r]) * WC7R(Cqu8R, v, w, s, t))
-                        +(0.5 / NC)*(
-                        + (yuR[s][v] * yudagR[w][t] - yuI[s][v] * yudagI[w][t]) * WC7I(Cqu8I, v, w, p, r)
-                        +(yuI[s][v] * yudagR[w][t] + yuR[s][v] * yudagI[w][t]) * WC7R(Cqu8R, v, w, p, r))
-
-                        - 0.5 * (
-                        + (yudagR[w][r] * yuR[s][v] - yudagI[w][r] * yuI[s][v]) * WC7I(Cqu8I, v, w, p, t)
-                        +(yudagI[w][r] * yuR[s][v] + yudagR[w][r] * yuI[s][v]) * WC7R(Cqu8R, v, w, p, t))
-                        - 0.5 * (
-                        + (yudagR[w][t] * yuR[p][v] - yudagI[w][t] * yuI[p][v]) * WC7I(Cqu8I, v, w, s, r)
-                        +(yudagI[w][t] * yuR[p][v] + yudagR[w][t] * yuI[p][v]) * WC7R(Cqu8R, v, w, s, r))
-
-                        //RGE 2
-                        ;
-            }
-        }
-        f[c] *= loop_factor;
-        c ++;
-    }
-    //CddR
-    for (d = 0; d < DWC6R; d ++) {
-        p = WC6R_indices[d][0];
-        r = WC6R_indices[d][1];
-        s = WC6R_indices[d][2];
-        t = WC6R_indices[d][3];
-        f[c] = + (gdR[p][r] * WC2R(CHdR, s, t) - gdI[p][r] * WC2I(CHdI, s, t))
-                +(gdR[s][t] * WC2R(CHdR, p, r) - gdI[s][t] * WC2I(CHdI, p, r))
-                //RGE 2
-                + TWO_THIRDS * g12 * YhYd *
-                (WC2R(CHdR, s, t) * delta[p][r] + WC2R(CHdR, p, r) * delta[s][t])
-                + 6. * g32 * WC6R(CddR, p, t, s, r) - 6. * (g32 / NC - 2. * Yd2 * g12) * WC6R(CddR, p, r, s, t)
-                ; //RGE 3
-        for (v = 0; v < NG; v ++) {
-            w = v; //Necessary since RGE 3 uses w as summed index
-            f[c] += + (gdR[p][v] * WC6R(CddR, v, r, s, t) - gdI[p][v] * WC6I(CddI, v, r, s, t))
-                    +(gdR[s][v] * WC6R(CddR, p, r, v, t) - gdI[s][v] * WC6I(CddI, p, r, v, t))
-                    +(WC6R(CddR, p, v, s, t) * gdR[v][r] - WC6I(CddI, p, v, s, t) * gdI[v][r])
-                    +(WC6R(CddR, p, r, s, v) * gdR[v][t] - WC6I(CddI, p, r, s, v) * gdI[v][t])
-                    //RGE 2
-                    + TWO_THIRDS * g12 * NC * Yd2 * (
-                    WC6R(CddR, p, r, w, w) * delta[s][t] + WC6R(CddR, s, t, w, w) * delta[p][r]
-                    + WC6R(CddR, w, w, p, r) * delta[s][t] + WC6R(CddR, w, w, s, t) * delta[p][r])
-                    + TWO_THIRDS * g12 * Yd2 * (
-                    WC6R(CddR, p, w, w, r) * delta[s][t] + WC6R(CddR, s, w, w, t) * delta[p][r]
-                    + WC6R(CddR, w, t, s, w) * delta[p][r] + WC6R(CddR, w, r, p, w) * delta[s][t])
-                    + ONE_THIRD * g32 * (
-                    WC6R(CddR, p, w, w, t) * delta[r][s] + WC6R(CddR, s, w, w, r) * delta[p][t]
-                    + WC6R(CddR, w, t, p, w) * delta[r][s] + WC6R(CddR, w, r, s, w) * delta[p][t])
-                    -(ONE_THIRD / NC) * g32 * (
-                    WC6R(CddR, p, w, w, r) * delta[s][t] + WC6R(CddR, s, w, w, t) * delta[p][r]
-                    + WC6R(CddR, w, t, s, w) * delta[p][r] + WC6R(CddR, w, r, p, w) * delta[s][t])
-
-                    + FOUR_THIRDS * g12 * YdYl * (
-                    WC7R(CldR, w, w, p, r) * delta[s][t] + WC7R(CldR, w, w, s, t) * delta[p][r])
-                    + FOUR_THIRDS * g12 * NC * YdYq * (
-                    WC7R(Cqd1R, w, w, p, r) * delta[s][t] + WC7R(Cqd1R, w, w, s, t) * delta[p][r])
-                    + ONE_THIRD * g32 * (
-                    WC7R(Cqd8R, w, w, s, r) * delta[p][t] + WC7R(Cqd8R, w, w, p, t) * delta[r][s])
-                    -(ONE_THIRD / NC) * g32 * (
-                    WC7R(Cqd8R, w, w, p, r) * delta[s][t] + WC7R(Cqd8R, w, w, s, t) * delta[p][r])
-                    + TWO_THIRDS * g12 * YdYe * (
-                    WC7R(CedR, w, w, p, r) * delta[s][t] + WC7R(CedR, w, w, s, t) * delta[p][r])
-                    + TWO_THIRDS * g12 * NC * YuYd * (
-                    WC7R(Cud1R, w, w, p, r) * delta[s][t] + WC7R(Cud1R, w, w, s, t) * delta[p][r])
-                    + ONE_SIXTH * g32 * (
-                    WC7R(Cud8R, w, w, p, t) * delta[r][s] + WC7R(Cud8R, w, w, s, r) * delta[p][t])
-                    -(ONE_SIXTH / NC) * g32 * (
-                    WC7R(Cud8R, w, w, p, r) * delta[s][t] + WC7R(Cud8R, w, w, s, t) * delta[p][r])
-                    ; //RGE 3
-            for (w = 0; w < NG; w ++) {
-                f[c] += - (
-                        + (yddagR[w][r] * ydR[p][v] - yddagI[w][r] * ydI[p][v]) * WC7R(Cqd1R, v, w, s, t)
-                        -(yddagI[w][r] * ydR[p][v] + yddagR[w][r] * ydI[p][v]) * WC7I(Cqd1I, v, w, s, t))
-                        -(
-                        + (yddagR[w][t] * ydR[s][v] - yddagI[w][t] * ydI[s][v]) * WC7R(Cqd1R, v, w, p, r)
-                        -(yddagI[w][t] * ydR[s][v] + yddagR[w][t] * ydI[s][v]) * WC7I(Cqd1I, v, w, p, r))
-
-                        +(0.5 / NC)*(
-                        + (ydR[p][v] * yddagR[w][r] - ydI[p][v] * yddagI[w][r]) * WC7R(Cqd8R, v, w, s, t)
-                        -(ydI[p][v] * yddagR[w][r] + ydR[p][v] * yddagI[w][r]) * WC7I(Cqd8I, v, w, s, t))
-                        +(0.5 / NC)*(
-                        + (ydR[s][v] * yddagR[w][t] - ydI[s][v] * yddagI[w][t]) * WC7R(Cqd8R, v, w, p, r)
-                        -(ydI[s][v] * yddagR[w][t] + ydR[s][v] * yddagI[w][t]) * WC7I(Cqd8I, v, w, p, r))
-
-                        - 0.5 * (
-                        + (yddagR[w][r] * ydR[s][v] - yddagI[w][r] * ydI[s][v]) * WC7R(Cqd8R, v, w, p, t)
-                        -(yddagI[w][r] * ydR[s][v] + yddagR[w][r] * ydI[s][v]) * WC7I(Cqd8I, v, w, p, t))
-                        - 0.5 * (
-                        + (yddagR[w][t] * ydR[p][v] - yddagI[w][t] * ydI[p][v]) * WC7R(Cqd8R, v, w, s, r)
-                        -(yddagI[w][t] * ydR[p][v] + yddagR[w][t] * ydI[p][v]) * WC7I(Cqd8I, v, w, s, r))
-
-                        //RGE 2
-                        ;
-            }
-        }
-
-        f[c] *= loop_factor;
-        c ++;
-    }
-    //CddI
-    for (d = 0; d < DWC6I; d ++) {
-        p = WC6I_indices[d][0];
-        r = WC6I_indices[d][1];
-        s = WC6I_indices[d][2];
-        t = WC6I_indices[d][3];
-        f[c] = + (gdI[p][r] * WC2R(CHdR, s, t) + gdR[p][r] * WC2I(CHdI, s, t))
-                +(gdI[s][t] * WC2R(CHdR, p, r) + gdR[s][t] * WC2I(CHdI, p, r))
-                //RGE 2
-                + TWO_THIRDS * g12 * YhYd *
-                (WC2I(CHdI, s, t) * delta[p][r] + WC2I(CHdI, p, r) * delta[s][t])
-                + 6. * g32 * WC6I(CddI, p, t, s, r) - 6. * (g32 / NC - 2. * Yd2 * g12) * WC6I(CddI, p, r, s, t)
-                ; //RGE 3
-        for (v = 0; v < NG; v ++) {
-            w = v; //Necessary since RGE 3 uses w as summed index
-            f[c] += + (gdI[p][v] * WC6R(CddR, v, r, s, t) + gdR[p][v] * WC6I(CddI, v, r, s, t))
-                    +(gdI[s][v] * WC6R(CddR, p, r, v, t) + gdR[s][v] * WC6I(CddI, p, r, v, t))
-                    +(WC6R(CddR, p, v, s, t) * gdI[v][r] + WC6I(CddI, p, v, s, t) * gdR[v][r])
-                    +(WC6R(CddR, p, r, s, v) * gdI[v][t] + WC6I(CddI, p, r, s, v) * gdR[v][t])
-                    //RGE 2
-                    + TWO_THIRDS * g12 * NC * Yd2 * (
-                    WC6I(CddI, p, r, w, w) * delta[s][t] + WC6I(CddI, s, t, w, w) * delta[p][r]
-                    + WC6I(CddI, w, w, p, r) * delta[s][t] + WC6I(CddI, w, w, s, t) * delta[p][r])
-                    + TWO_THIRDS * g12 * Yd2 * (
-                    WC6I(CddI, p, w, w, r) * delta[s][t] + WC6I(CddI, s, w, w, t) * delta[p][r]
-                    + WC6I(CddI, w, t, s, w) * delta[p][r] + WC6I(CddI, w, r, p, w) * delta[s][t])
-                    + ONE_THIRD * g32 * (
-                    WC6I(CddI, p, w, w, t) * delta[r][s] + WC6I(CddI, s, w, w, r) * delta[p][t]
-                    + WC6I(CddI, w, t, p, w) * delta[r][s] + WC6I(CddI, w, r, s, w) * delta[p][t])
-                    -(ONE_THIRD / NC) * g32 * (
-                    WC6I(CddI, p, w, w, r) * delta[s][t] + WC6I(CddI, s, w, w, t) * delta[p][r]
-                    + WC6I(CddI, w, t, s, w) * delta[p][r] + WC6I(CddI, w, r, p, w) * delta[s][t])
-
-                    + FOUR_THIRDS * g12 * YdYl * (
-                    WC7I(CldI, w, w, p, r) * delta[s][t] + WC7I(CldI, w, w, s, t) * delta[p][r])
-                    + FOUR_THIRDS * g12 * NC * YdYq * (
-                    WC7I(Cqd1I, w, w, p, r) * delta[s][t] + WC7I(Cqd1I, w, w, s, t) * delta[p][r])
-                    + ONE_THIRD * g32 * (
-                    WC7I(Cqd8I, w, w, s, r) * delta[p][t] + WC7I(Cqd8I, w, w, p, t) * delta[r][s])
-                    -(ONE_THIRD / NC) * g32 * (
-                    WC7I(Cqd8I, w, w, p, r) * delta[s][t] + WC7I(Cqd8I, w, w, s, t) * delta[p][r])
-                    + TWO_THIRDS * g12 * YdYe * (
-                    WC7I(CedI, w, w, p, r) * delta[s][t] + WC7I(CedI, w, w, s, t) * delta[p][r])
-                    + TWO_THIRDS * g12 * NC * YuYd * (
-                    WC7I(Cud1I, w, w, p, r) * delta[s][t] + WC7I(Cud1I, w, w, s, t) * delta[p][r])
-                    + ONE_SIXTH * g32 * (
-                    WC7I(Cud8I, w, w, p, t) * delta[r][s] + WC7I(Cud8I, w, w, s, r) * delta[p][t])
-                    -(ONE_SIXTH / NC) * g32 * (
-                    WC7I(Cud8I, w, w, p, r) * delta[s][t] + WC7I(Cud8I, w, w, s, t) * delta[p][r])
-                    ; //RGE 3
-            for (w = 0; w < NG; w ++) {
-                f[c] += - (
-                        + (yddagR[w][r] * ydR[p][v] - yddagI[w][r] * ydI[p][v]) * WC7I(Cqd1I, v, w, s, t)
-                        +(yddagI[w][r] * ydR[p][v] + yddagR[w][r] * ydI[p][v]) * WC7R(Cqd1R, v, w, s, t))
-                        -(
-                        + (yddagR[w][t] * ydR[s][v] - yddagI[w][t] * ydI[s][v]) * WC7I(Cqd1I, v, w, p, r)
-                        +(yddagI[w][t] * ydR[s][v] + yddagR[w][t] * ydI[s][v]) * WC7R(Cqd1R, v, w, p, r))
-
-                        +(0.5 / NC)*(
-                        + (ydR[p][v] * yddagR[w][r] - ydI[p][v] * yddagI[w][r]) * WC7I(Cqd8I, v, w, s, t)
-                        +(ydI[p][v] * yddagR[w][r] + ydR[p][v] * yddagI[w][r]) * WC7R(Cqd8R, v, w, s, t))
-                        +(0.5 / NC)*(
-                        + (ydR[s][v] * yddagR[w][t] - ydI[s][v] * yddagI[w][t]) * WC7I(Cqd8I, v, w, p, r)
-                        +(ydI[s][v] * yddagR[w][t] + ydR[s][v] * yddagI[w][t]) * WC7R(Cqd8R, v, w, p, r))
-
-                        - 0.5 * (
-                        + (yddagR[w][r] * ydR[s][v] - yddagI[w][r] * ydI[s][v]) * WC7I(Cqd8I, v, w, p, t)
-                        +(yddagI[w][r] * ydR[s][v] + yddagR[w][r] * ydI[s][v]) * WC7R(Cqd8R, v, w, p, t))
-                        - 0.5 * (
-                        + (yddagR[w][t] * ydR[p][v] - yddagI[w][t] * ydI[p][v]) * WC7I(Cqd8I, v, w, s, r)
-                        +(yddagI[w][t] * ydR[p][v] + yddagR[w][t] * ydI[p][v]) * WC7R(Cqd8R, v, w, s, r))
-
-                        //RGE 2
-                        ;
-            }
-        }
-        f[c] *= loop_factor;
-        c ++;
-    }
-    //CeuR
-    for (d = 0; d < DWC7R; d ++) {
-        p = WC7R_indices[d][0];
-        r = WC7R_indices[d][1];
-        s = WC7R_indices[d][2];
-        t = WC7R_indices[d][3];
-        f[c] = 2. * (geR[p][r] * WC2R(CHuR, s, t) - geI[p][r] * WC2I(CHuI, s, t))
-                - 2. * (guR[s][t] * WC2R(CHeR, p, r) - guI[s][t] * WC2I(CHeI, p, r))
-                //RGE 2
-                + FOUR_THIRDS * g12 * YhYe * WC2R(CHuR, s, t) * delta[p][r]
-                + FOUR_THIRDS * g12 * YhYu * WC2R(CHeR, p, r) * delta[s][t]
-                + 12. * g12 * YuYe * WC7R(CeuR, p, r, s, t); //RGE 3
-
-        for (v = 0; v < NG; v ++) {
-            w = v; //Necessary since RGE 3 uses w as summed index
-            f[c] += (geR[p][v] * WC7R(CeuR, v, r, s, t) - geI[p][v] * WC7I(CeuI, v, r, s, t))
-                    +(guR[s][v] * WC7R(CeuR, p, r, v, t) - guI[s][v] * WC7I(CeuI, p, r, v, t))
-                    +(WC7R(CeuR, p, v, s, t) * geR[v][r] - WC7I(CeuI, p, v, s, t) * geI[v][r])
-                    +(WC7R(CeuR, p, r, s, v) * guR[v][t] - WC7I(CeuI, p, r, s, v) * guI[v][t])
-                    //RGE 2
-                    + EIGHT_THIRDS * g12 * YuYl * WC7R(CleR, w, w, p, r) * delta[s][t]
-                    + EIGHT_THIRDS * g12 * YeYl * WC7R(CluR, w, w, s, t) * delta[p][r]
-                    + EIGHT_THIRDS * g12 * NC * YuYq * WC7R(CqeR, w, w, p, r) * delta[s][t]
-                    + EIGHT_THIRDS * g12 * NC * YeYq * WC7R(Cqu1R, w, w, s, t) * delta[p][r]
-
-                    + FOUR_THIRDS * g12 * NC * YuYe * (
-                    + WC6R(CuuR, s, t, w, w) * delta[p][r] + WC6R(CuuR, w, w, s, t) * delta[p][r]
-                    )
-                    + FOUR_THIRDS * g12 * YuYe * (
-                    + WC6R(CuuR, s, w, w, t) * delta[p][r] + WC6R(CuuR, w, t, s, w) * delta[p][r]
-                    )
-                    + FOUR_THIRDS * g12 * YuYe * (
-                    + WC8R(CeeR, p, r, w, w) * delta[s][t] + WC8R(CeeR, w, w, p, r) * delta[s][t]
-                    + WC8R(CeeR, p, w, w, r) * delta[s][t] + WC8R(CeeR, w, r, p, w) * delta[s][t]
-                    )
-                    + FOUR_THIRDS * g12 * NC * Yu2 * WC7R(CeuR, p, r, w, w) * delta[s][t]
-                    + FOUR_THIRDS * g12 * Ye2 * WC7R(CeuR, w, w, s, t) * delta[p][r]
-                    + FOUR_THIRDS * g12 * NC * YdYe * WC7R(Cud1R, s, t, w, w) * delta[p][r]
-                    + FOUR_THIRDS * g12 * NC * YuYd * WC7R(CedR, p, r, w, w) * delta[s][t]
-                    ; //RGE 3
-            for (w = 0; w < NG; w ++) {
-                f[c] += (
-                        + (yeR[p][v] * yuR[s][w] - yeI[p][v] * yuI[s][w]) * WC5(Clequ1R, v, r, w, t)
-                        - (yeI[p][v] * yuR[s][w] + yeR[p][v] * yuI[s][w]) * WC5(Clequ1I, v, r, w, t)
-                        +(yedagR[v][r] * yudagR[w][t] - yedagI[v][r] * yudagI[w][t]) * WC5(Clequ1R, v, p, w, s)
-                        +(yedagI[v][r] * yudagR[w][t] + yedagR[v][r] * yudagI[w][t]) * WC5(Clequ1I, v, p, w, s)
-                        )
-                        - 2. * (
-                        + (yeR[p][v] * yedagR[w][r] - yeI[p][v] * yedagI[w][r]) * WC7R(CluR, v, w, s, t)
-                        -(yeI[p][v] * yedagR[w][r] + yeR[p][v] * yedagI[w][r]) * WC7I(CluI, v, w, s, t)
-                        )
-                        - 12. * (
-                        + (yeR[p][v] * yuR[s][w] - yeI[p][v] * yuI[s][w]) * WC5(Clequ3R, v, r, w, t)
-                        - (yeI[p][v] * yuR[s][w] + yeR[p][v] * yuI[s][w]) * WC5(Clequ3I, v, r, w, t)
-                        +(yedagR[v][r] * yudagR[w][t] - yedagI[v][r] * yudagI[w][t]) * WC5(Clequ3R, v, p, w, s)
-                        +(yedagI[v][r] * yudagR[w][t] + yedagR[v][r] * yudagI[w][t]) * WC5(Clequ3I, v, p, w, s)
-                        )
-                        - 2. * (
-                        + (yuR[s][v] * yudagR[w][t] - yuI[s][v] * yudagI[w][t]) * WC7R(CqeR, v, w, p, r)
-                        -(yuI[s][v] * yudagR[w][t] + yuR[s][v] * yudagI[w][t]) * WC7I(CqeI, v, w, p, r)
-                        )
-                        ; //RGE 2
-            }
-        }
-        f[c] *= loop_factor;
-        c ++;
-    }
-    //CeuI
-    for (d = 0; d < DWC7I; d ++) {
-        p = WC7I_indices[d][0];
-        r = WC7I_indices[d][1];
-        s = WC7I_indices[d][2];
-        t = WC7I_indices[d][3];
-        f[c] = 2. * (geI[p][r] * WC2R(CHuR, s, t) + geR[p][r] * WC2I(CHuI, s, t))
-                - 2. * (guI[s][t] * WC2R(CHeR, p, r) + guR[s][t] * WC2I(CHeI, p, r))
-                //RGE 2
-                + FOUR_THIRDS * g12 * YhYe * WC2I(CHuI, s, t) * delta[p][r]
-                + FOUR_THIRDS * g12 * YhYu * WC2I(CHeI, p, r) * delta[s][t]
-                + 12. * g12 * YuYe * WC7I(CeuI, p, r, s, t); //RGE 3
-        for (v = 0; v < NG; v ++) {
-            w = v; //Necessary since RGE 3 uses w as summed index
-            f[c] += (geI[p][v] * WC7R(CeuR, v, r, s, t) + geR[p][v] * WC7I(CeuI, v, r, s, t))
-                    +(guI[s][v] * WC7R(CeuR, p, r, v, t) + guR[s][v] * WC7I(CeuI, p, r, v, t))
-                    +(WC7R(CeuR, p, v, s, t) * geI[v][r] + WC7I(CeuI, p, v, s, t) * geR[v][r])
-                    +(WC7R(CeuR, p, r, s, v) * guI[v][t] + WC7I(CeuI, p, r, s, v) * guR[v][t])
-                    //RGE 2
-                    + EIGHT_THIRDS * g12 * YuYl * WC7I(CleI, w, w, p, r) * delta[s][t]
-                    + EIGHT_THIRDS * g12 * YeYl * WC7I(CluI, w, w, s, t) * delta[p][r]
-                    + EIGHT_THIRDS * g12 * NC * YuYq * WC7I(CqeI, w, w, p, r) * delta[s][t]
-                    + EIGHT_THIRDS * g12 * NC * YeYq * WC7I(Cqu1I, w, w, s, t) * delta[p][r]
-
-                    + FOUR_THIRDS * g12 * NC * YuYe * (
-                    + WC6I(CuuI, s, t, w, w) * delta[p][r] + WC6I(CuuI, w, w, s, t) * delta[p][r]
-                    )
-                    + FOUR_THIRDS * g12 * YuYe * (
-                    + WC6I(CuuI, s, w, w, t) * delta[p][r] + WC6I(CuuI, w, t, s, w) * delta[p][r]
-                    )
-                    + FOUR_THIRDS * g12 * YuYe * (
-                    + WC8I(CeeI, p, r, w, w) * delta[s][t] + WC8I(CeeI, w, w, p, r) * delta[s][t]
-                    + WC8I(CeeI, p, w, w, r) * delta[s][t] + WC8I(CeeI, w, r, p, w) * delta[s][t]
-                    )
-                    + FOUR_THIRDS * g12 * NC * Yu2 * WC7I(CeuI, p, r, w, w) * delta[s][t]
-                    + FOUR_THIRDS * g12 * Ye2 * WC7I(CeuI, w, w, s, t) * delta[p][r]
-                    + FOUR_THIRDS * g12 * NC * YdYe * WC7I(Cud1I, s, t, w, w) * delta[p][r]
-                    + FOUR_THIRDS * g12 * NC * YuYd * WC7I(CedI, p, r, w, w) * delta[s][t]
-                    ; //RGE 3
-            for (w = 0; w < NG; w ++) {
-                f[c] += (
-                        + (yeR[p][v] * yuR[s][w] - yeI[p][v] * yuI[s][w]) * WC5(Clequ1I, v, r, w, t)
-                        +(yeI[p][v] * yuR[s][w] + yeR[p][v] * yuI[s][w]) * WC5(Clequ1R, v, r, w, t)
-                        -(yedagR[v][r] * yudagR[w][t] - yedagI[v][r] * yudagI[w][t]) * WC5(Clequ1I, v, p, w, s)
-                        +(yedagI[v][r] * yudagR[w][t] + yedagR[v][r] * yudagI[w][t]) * WC5(Clequ1R, v, p, w, s)
-                        )
-                        - 2. * (
-                        + (yeR[p][v] * yedagR[w][r] - yeI[p][v] * yedagI[w][r]) * WC7I(CluI, v, w, s, t)
-                        +(yeI[p][v] * yedagR[w][r] + yeR[p][v] * yedagI[w][r]) * WC7R(CluR, v, w, s, t)
-                        )
-                        - 12. * (
-                        + (yeR[p][v] * yuR[s][w] - yeI[p][v] * yuI[s][w]) * WC5(Clequ3I, v, r, w, t)
-                        + (yeI[p][v] * yuR[s][w] + yeR[p][v] * yuI[s][w]) * WC5(Clequ3R, v, r, w, t)
-                        - (yedagR[v][r] * yudagR[w][t] - yedagI[v][r] * yudagI[w][t]) * WC5(Clequ3I, v, p, w, s)
-                        + (yedagI[v][r] * yudagR[w][t] + yedagR[v][r] * yudagI[w][t]) * WC5(Clequ3R, v, p, w, s)
-                        )
-                        - 2. * (
-                        + (yuR[s][v] * yudagR[w][t] - yuI[s][v] * yudagI[w][t]) * WC7I(CqeI, v, w, p, r)
-                        +(yuI[s][v] * yudagR[w][t] + yuR[s][v] * yudagI[w][t]) * WC7R(CqeR, v, w, p, r)
-                        )
-                        ; //RGE 2
-            }
-        }
-        f[c] *= loop_factor;
-        c ++;
-    }
-    //CedR
-    for (d = 0; d < DWC7R; d ++) {
-        p = WC7R_indices[d][0];
-        r = WC7R_indices[d][1];
-        s = WC7R_indices[d][2];
-        t = WC7R_indices[d][3];
-
-        f[c] = 2. * (geR[p][r] * WC2R(CHdR, s, t) - geI[p][r] * WC2I(CHdI, s, t))
-                + 2. * (gdR[s][t] * WC2R(CHeR, p, r) - gdI[s][t] * WC2I(CHeI, p, r))
-                //RGE 2
-                + FOUR_THIRDS * g12 * YhYe * WC2R(CHdR, s, t) * delta[p][r]
-                + FOUR_THIRDS * g12 * YhYd * WC2R(CHeR, p, r) * delta[s][t]
-                + 12. * YdYe * g12 * WC7R(CedR, p, r, s, t)
-                ; //RGE 3
-        for (v = 0; v < NG; v ++) {
-            w = v; //Necessary since RGE 3 uses w as summed index
-            f[c] += (geR[p][v] * WC7R(CedR, v, r, s, t) - geI[p][v] * WC7I(CedI, v, r, s, t))
-                    +(gdR[s][v] * WC7R(CedR, p, r, v, t) - gdI[s][v] * WC7I(CedI, p, r, v, t))
-                    +(WC7R(CedR, p, v, s, t) * geR[v][r] - WC7I(CedI, p, v, s, t) * geI[v][r])
-                    +(WC7R(CedR, p, r, s, v) * gdR[v][t] - WC7I(CedI, p, r, s, v) * gdI[v][t])
-                    //RGE 2
-                    + FOUR_THIRDS * g12 * NC * YdYe * (
-                    + WC6R(CddR, s, t, w, w) * delta[p][r] + WC6R(CddR, w, w, s, t) * delta[p][r]
-                    )
-                    + FOUR_THIRDS * g12 * YdYe * (
-                    + WC6R(CddR, s, w, w, t) * delta[p][r] + WC6R(CddR, w, t, s, w) * delta[p][r]
-                    )
-                    + FOUR_THIRDS * g12 * YdYe * (
-                    + WC8R(CeeR, p, r, w, w) * delta[s][t] + WC8R(CeeR, w, w, p, r) * delta[s][t]
-                    + WC8R(CeeR, p, w, w, r) * delta[s][t] + WC8R(CeeR, w, r, p, w) * delta[s][t]
-                    )
-                    + EIGHT_THIRDS * g12 * YeYl * WC7R(CldR, w, w, s, t) * delta[p][r]
-                    + EIGHT_THIRDS * g12 * YdYl * WC7R(CleR, w, w, p, r) * delta[s][t]
-                    + EIGHT_THIRDS * g12 * NC * YeYq * WC7R(Cqd1R, w, w, s, t) * delta[p][r]
-                    + EIGHT_THIRDS * g12 * NC * YdYq * WC7R(CqeR, w, w, p, r) * delta[s][t]
-
-                    + FOUR_THIRDS * g12 * NC * YuYd * WC7R(CeuR, p, r, w, w) * delta[s][t]
-                    + FOUR_THIRDS * g12 * NC * YuYe * WC7R(Cud1R, w, w, s, t) * delta[p][r]
-
-                    + FOUR_THIRDS * g12 * NC * Yd2 * WC7R(CedR, p, r, w, w) * delta[s][t]
-                    + FOUR_THIRDS * g12 * Ye2 * WC7R(CedR, w, w, s, t) * delta[p][r]
-                    ; //RGE 3
-            for (w = 0; w < NG; w ++) {
-                f[c] += - 2. * (
-                        + (yeR[p][v] * yedagR[w][r] - yeI[p][v] * yedagI[w][r]) * WC7R(CldR, v, w, s, t)
-                        -(yeI[p][v] * yedagR[w][r] + yeR[p][v] * yedagI[w][r]) * WC7I(CldI, v, w, s, t)
-                        )
-                        - 2. * (
-                        + (ydR[s][v] * yddagR[w][t] - ydI[s][v] * yddagI[w][t]) * WC7R(CqeR, v, w, p, r)
-                        -(ydI[s][v] * yddagR[w][t] + ydR[s][v] * yddagI[w][t]) * WC7I(CqeI, v, w, p, r)
-                        )
-                        +(
-                        + (yeR[p][v] * yddagR[w][t] - yeI[p][v] * yddagI[w][t]) * WC5(CledqR, v, r, s, w)
-                        -(yeI[p][v] * yddagR[w][t] + yeR[p][v] * yddagI[w][t]) * WC5(CledqI, v, r, s, w)
-                        )
-                        +(
-                        + (yedagR[v][r] * ydR[s][w] - yedagI[v][r] * ydI[s][w]) * WC5(CledqR, v, p, t, w)
-                        +(yedagI[v][r] * ydR[s][w] + yedagR[v][r] * ydI[s][w]) * WC5(CledqI, v, p, t, w)
-                        )
-                        //RGE 2
-                        ;
-            }
-        }
-        f[c] *= loop_factor;
-        c ++;
-    }
-    //CedI
-    for (d = 0; d < DWC7I; d ++) {
-        p = WC7I_indices[d][0];
-        r = WC7I_indices[d][1];
-        s = WC7I_indices[d][2];
-        t = WC7I_indices[d][3];
-
-        f[c] = 2. * (geI[p][r] * WC2R(CHdR, s, t) + geR[p][r] * WC2I(CHdI, s, t))
-                + 2. * (gdI[s][t] * WC2R(CHeR, p, r) + gdR[s][t] * WC2I(CHeI, p, r))
-                //RGE 2
-                + FOUR_THIRDS * g12 * YhYe * WC2I(CHdI, s, t) * delta[p][r]
-                + FOUR_THIRDS * g12 * YhYd * WC2I(CHeI, p, r) * delta[s][t]
-                + 12. * YdYe * g12 * WC7I(CedI, p, r, s, t)
-                ; //RGE 3
-        for (v = 0; v < NG; v ++) {
-            w = v; //Necessary since RGE 3 uses w as summed index
-
-            f[c] += (geI[p][v] * WC7R(CedR, v, r, s, t) + geR[p][v] * WC7I(CedI, v, r, s, t))
-                    +(gdI[s][v] * WC7R(CedR, p, r, v, t) + gdR[s][v] * WC7I(CedI, p, r, v, t))
-                    +(WC7R(CedR, p, v, s, t) * geI[v][r] + WC7I(CedI, p, v, s, t) * geR[v][r])
-                    +(WC7R(CedR, p, r, s, v) * gdI[v][t] + WC7I(CedI, p, r, s, v) * gdR[v][t])
-                    //RGE 2
-                    + FOUR_THIRDS * g12 * NC * YdYe * (
-                    + WC6I(CddI, s, t, w, w) * delta[p][r] + WC6I(CddI, w, w, s, t) * delta[p][r]
-                    )
-                    + FOUR_THIRDS * g12 * YdYe * (
-                    + WC6I(CddI, s, w, w, t) * delta[p][r] + WC6I(CddI, w, t, s, w) * delta[p][r]
-                    )
-                    + FOUR_THIRDS * g12 * YdYe * (
-                    + WC8I(CeeI, p, r, w, w) * delta[s][t] + WC8I(CeeI, w, w, p, r) * delta[s][t]
-                    + WC8I(CeeI, p, w, w, r) * delta[s][t] + WC8I(CeeI, w, r, p, w) * delta[s][t]
-                    )
-                    + EIGHT_THIRDS * g12 * YeYl * WC7I(CldI, w, w, s, t) * delta[p][r]
-                    + EIGHT_THIRDS * g12 * YdYl * WC7I(CleI, w, w, p, r) * delta[s][t]
-                    + EIGHT_THIRDS * g12 * NC * YeYq * WC7I(Cqd1I, w, w, s, t) * delta[p][r]
-                    + EIGHT_THIRDS * g12 * NC * YdYq * WC7I(CqeI, w, w, p, r) * delta[s][t]
-
-                    + FOUR_THIRDS * g12 * NC * YuYd * WC7I(CeuI, p, r, w, w) * delta[s][t]
-                    + FOUR_THIRDS * g12 * NC * YuYe * WC7I(Cud1I, w, w, s, t) * delta[p][r]
-
-                    + FOUR_THIRDS * g12 * NC * Yd2 * WC7I(CedI, p, r, w, w) * delta[s][t]
-                    + FOUR_THIRDS * g12 * Ye2 * WC7I(CedI, w, w, s, t) * delta[p][r]
-                    ; //RGE 3
-            ;
-            for (w = 0; w < NG; w ++) {
-                f[c] += - 2. * (
-                        + (yeR[p][v] * yedagR[w][r] - yeI[p][v] * yedagI[w][r]) * WC7I(CldI, v, w, s, t)
-                        +(yeI[p][v] * yedagR[w][r] + yeR[p][v] * yedagI[w][r]) * WC7R(CldR, v, w, s, t)
-                        )
-                        - 2. * (
-                        + (ydR[s][v] * yddagR[w][t] - ydI[s][v] * yddagI[w][t]) * WC7I(CqeI, v, w, p, r)
-                        +(ydI[s][v] * yddagR[w][t] + ydR[s][v] * yddagI[w][t]) * WC7R(CqeR, v, w, p, r)
-                        )
-                        +(
-                        + (yeR[p][v] * yddagR[w][t] - yeI[p][v] * yddagI[w][t]) * WC5(CledqI, v, r, s, w)
-                        +(yeI[p][v] * yddagR[w][t] + yeR[p][v] * yddagI[w][t]) * WC5(CledqR, v, r, s, w)
-                        )
-                        +(
-                        - (yedagR[v][r] * ydR[s][w] - yedagI[v][r] * ydI[s][w]) * WC5(CledqI, v, p, t, w)
-                        +(yedagI[v][r] * ydR[s][w] + yedagR[v][r] * ydI[s][w]) * WC5(CledqR, v, p, t, w)
-                        )
-                        //RGE 2
-                        ;
-            }
-        }
-        f[c] *= loop_factor;
-        c ++;
-    }
-    //Cud1R
-    for (d = 0; d < DWC7R; d ++) {
-        p = WC7R_indices[d][0];
-        r = WC7R_indices[d][1];
-        s = WC7R_indices[d][2];
-        t = WC7R_indices[d][3];
-        f[c] =
-                - 2. * (guR[p][r] * WC2R(CHdR, s, t) - guI[p][r] * WC2I(CHdI, s, t))
-                + 2. * (gdR[s][t] * WC2R(CHuR, p, r) - gdI[s][t] * WC2I(CHuI, p, r))
-                +(2. / NC)*
-                (ydyudR[s][r] * WC1(CHudR, p, t) - ydyudI[s][r] * WC1(CHudI, p, t))
-                +(2. / NC)*
-                (yuyddR[p][t] * WC1(CHudR, r, s) + yuyddI[p][t] * WC1(CHudI, r, s))
-                //RGE 2
-                + FOUR_THIRDS * g12 * YhYu * WC2R(CHdR, s, t) * delta[p][r]
-                + FOUR_THIRDS * g12 * YhYd * WC2R(CHuR, p, r) * delta[s][t]
-                + 12. * YuYd * g12 * WC7R(Cud1R, p, r, s, t)
-                + 3. * ((NC2 - 1) / NC2) * g32 * WC7R(Cud8R, p, r, s, t)
-                //RGE 3
-                ;
-        for (v = 0; v < NG; v ++) {
-            w = v; //Necessary since RGE 3 uses w as summed index
-            f[c] +=
-                    + (guR[p][v] * WC7R(Cud1R, v, r, s, t) - guI[p][v] * WC7I(Cud1I, v, r, s, t))
-                    +(gdR[s][v] * WC7R(Cud1R, p, r, v, t) - gdI[s][v] * WC7I(Cud1I, p, r, v, t))
-                    +(WC7R(Cud1R, p, v, s, t) * guR[v][r] - WC7I(Cud1I, p, v, s, t) * guI[v][r])
-                    +(WC7R(Cud1R, p, r, s, v) * gdR[v][t] - WC7I(Cud1I, p, r, s, v) * gdI[v][t])
-                    //RGE 2
-                    + FOUR_THIRDS * g12 * NC * YuYd * delta[s][t]*(
-                    WC6R(CuuR, p, r, w, w) + WC6R(CuuR, w, w, p, r))
-                    + FOUR_THIRDS * g12 * YuYd * delta[s][t]*(
-                    WC6R(CuuR, p, w, w, r) + WC6R(CuuR, w, r, p, w))
-                    + FOUR_THIRDS * g12 * NC * YuYd * delta[p][r]*(
-                    WC6R(CddR, s, t, w, w) + WC6R(CddR, w, w, s, t))
-                    + FOUR_THIRDS * g12 * YuYd * delta[p][r]*(
-                    WC6R(CddR, s, w, w, t) + WC6R(CddR, w, t, s, w))
-                    + EIGHT_THIRDS * g12 * NC * YdYq * WC7R(Cqu1R, w, w, p, r) * delta[s][t]
-                    + EIGHT_THIRDS * g12 * NC * YuYq * WC7R(Cqd1R, w, w, s, t) * delta[p][r]
-                    + EIGHT_THIRDS * g12 * YdYl * WC7R(CluR, w, w, p, r) * delta[s][t]
-                    + EIGHT_THIRDS * g12 * YuYl * WC7R(CldR, w, w, s, t) * delta[p][r]
-                    + FOUR_THIRDS * g12 * NC * Yd2 * WC7R(Cud1R, p, r, w, w) * delta[s][t]
-                    + FOUR_THIRDS * g12 * NC * Yu2 * WC7R(Cud1R, w, w, s, t) * delta[p][r]
-                    + FOUR_THIRDS * g12 * YdYe * WC7R(CeuR, w, w, p, r) * delta[s][t]
-                    + FOUR_THIRDS * g12 * YuYe * WC7R(CedR, w, w, s, t) * delta[p][r]
-                    ; //RGE 3
-            for (w = 0; w < NG; w ++) {
-                f[c] += (1. / NC)*(
-                        + (ydR[s][v] * yuR[p][w] - ydI[s][v] * yuI[p][w]) * WC5(Cquqd1R, v, r, w, t)
-                        -(ydI[s][v] * yuR[p][w] + ydR[s][v] * yuI[p][w]) * WC5(Cquqd1I, v, r, w, t)
-                        +(yddagR[v][t] * yudagR[w][r] - yddagI[v][t] * yudagI[w][r]) * WC5(Cquqd1R, v, p, w, s)
-                        +(yddagI[v][t] * yudagR[w][r] + yddagR[v][t] * yudagI[w][r]) * WC5(Cquqd1I, v, p, w, s)
-                        )
-                        -(
-                        + (ydR[s][w] * yuR[p][v] - ydI[s][w] * yuI[p][v]) * WC5(Cquqd1R, v, r, w, t)
-                        -(ydI[s][w] * yuR[p][v] + ydR[s][w] * yuI[p][v]) * WC5(Cquqd1I, v, r, w, t)
-                        )
-                        -(
-                        + (yddagR[w][t] * yudagR[v][r] - yddagI[w][t] * yudagI[v][r]) * WC5(Cquqd1R, v, p, w, s)
-                        +(yddagI[w][t] * yudagR[v][r] + yddagR[w][t] * yudagI[v][r]) * WC5(Cquqd1I, v, p, w, s)
-                        )
-                        + 0.5 * ((NC2 - 1.) / NC2)*(
-                        + (ydR[s][v] * yuR[p][w] - ydI[s][v] * yuI[p][w]) * WC5(Cquqd8R, v, r, w, t)
-                        -(ydI[s][v] * yuR[p][w] + ydR[s][v] * yuI[p][w]) * WC5(Cquqd8I, v, r, w, t)
-                        +(yddagR[v][t] * yudagR[w][r] - yddagI[v][t] * yudagI[w][r]) * WC5(Cquqd8R, v, p, w, s)
-                        +(yddagI[v][t] * yudagR[w][r] + yddagR[v][t] * yudagI[w][r]) * WC5(Cquqd8I, v, p, w, s)
-                        )
-                        - 2. * (
-                        + (yuR[p][v] * yudagR[w][r] - yuI[p][v] * yudagI[w][r]) * WC7R(Cqd1R, v, w, s, t)
-                        -(yuI[p][v] * yudagR[w][r] + yuR[p][v] * yudagI[w][r]) * WC7I(Cqd1I, v, w, s, t)
-                        )
-                        - 2. * (
-                        + (ydR[s][v] * yddagR[w][t] - ydI[s][v] * yddagI[w][t]) * WC7R(Cqu1R, v, w, p, r)
-                        -(ydI[s][v] * yddagR[w][t] + ydR[s][v] * yddagI[w][t]) * WC7I(Cqu1I, v, w, p, r)
-                        )
-                        //RGE 2 
-                        ;
-            }
-        }
-        f[c] *= loop_factor;
-        c ++;
-    }
-    //Cud1I
-    for (d = 0; d < DWC7I; d ++) {
-        p = WC7I_indices[d][0];
-        r = WC7I_indices[d][1];
-        s = WC7I_indices[d][2];
-        t = WC7I_indices[d][3];
-        f[c] =
-                - 2. * (guI[p][r] * WC2R(CHdR, s, t) + guR[p][r] * WC2I(CHdI, s, t))
-                + 2. * (gdI[s][t] * WC2R(CHuR, p, r) + gdR[s][t] * WC2I(CHuI, p, r))
-                +(2. / NC)*
-                (ydyudI[s][r] * WC1(CHudR, p, t) + ydyudR[s][r] * WC1(CHudI, p, t))
-                +(2. / NC)*
-                (yuyddI[p][t] * WC1(CHudR, r, s) - yuyddR[p][t] * WC1(CHudI, r, s))
-                //RGE 2
-                + FOUR_THIRDS * g12 * YhYu * WC2I(CHdI, s, t) * delta[p][r]
-                + FOUR_THIRDS * g12 * YhYd * WC2I(CHuI, p, r) * delta[s][t]
-                + 12. * YuYd * g12 * WC7I(Cud1I, p, r, s, t)
-                + 3. * ((NC2 - 1) / NC2) * g32 * WC7I(Cud8I, p, r, s, t)
-                //RGE 3
-                ;
-        for (v = 0; v < NG; v ++) {
-            w = v; //Necessary since RGE 3 uses w as summed index
-            f[c] +=
-                    + (guI[p][v] * WC7R(Cud1R, v, r, s, t) + guR[p][v] * WC7I(Cud1I, v, r, s, t))
-                    +(gdI[s][v] * WC7R(Cud1R, p, r, v, t) + gdR[s][v] * WC7I(Cud1I, p, r, v, t))
-                    +(WC7R(Cud1R, p, v, s, t) * guI[v][r] + WC7I(Cud1I, p, v, s, t) * guR[v][r])
-                    +(WC7R(Cud1R, p, r, s, v) * gdI[v][t] + WC7I(Cud1I, p, r, s, v) * gdR[v][t])
-                    //RGE 2
-                    + FOUR_THIRDS * g12 * NC * YuYd * delta[s][t]*(
-                    WC6I(CuuI, p, r, w, w) + WC6I(CuuI, w, w, p, r))
-                    + FOUR_THIRDS * g12 * YuYd * delta[s][t]*(
-                    WC6I(CuuI, p, w, w, r) + WC6I(CuuI, w, r, p, w))
-                    + FOUR_THIRDS * g12 * NC * YuYd * delta[p][r]*(
-                    WC6I(CddI, s, t, w, w) + WC6I(CddI, w, w, s, t))
-                    + FOUR_THIRDS * g12 * YuYd * delta[p][r]*(
-                    WC6I(CddI, s, w, w, t) + WC6I(CddI, w, t, s, w))
-                    + EIGHT_THIRDS * g12 * NC * YdYq * WC7I(Cqu1I, w, w, p, r) * delta[s][t]
-                    + EIGHT_THIRDS * g12 * NC * YuYq * WC7I(Cqd1I, w, w, s, t) * delta[p][r]
-                    + EIGHT_THIRDS * g12 * YdYl * WC7I(CluI, w, w, p, r) * delta[s][t]
-                    + EIGHT_THIRDS * g12 * YuYl * WC7I(CldI, w, w, s, t) * delta[p][r]
-                    + FOUR_THIRDS * g12 * NC * Yd2 * WC7I(Cud1I, p, r, w, w) * delta[s][t]
-                    + FOUR_THIRDS * g12 * NC * Yu2 * WC7I(Cud1I, w, w, s, t) * delta[p][r]
-                    + FOUR_THIRDS * g12 * YdYe * WC7I(CeuI, w, w, p, r) * delta[s][t]
-                    + FOUR_THIRDS * g12 * YuYe * WC7I(CedI, w, w, s, t) * delta[p][r]
-                    ; //RGE 3
-            for (w = 0; w < NG; w ++) {
-                f[c] +=
-                        + (1. / NC)*(
-                        + (ydR[s][v] * yuR[p][w] - ydI[s][v] * yuI[p][w]) * WC5(Cquqd1I, v, r, w, t)
-                        +(ydI[s][v] * yuR[p][w] + ydR[s][v] * yuI[p][w]) * WC5(Cquqd1R, v, r, w, t)
-                        -(yddagR[v][t] * yudagR[w][r] - yddagI[v][t] * yudagI[w][r]) * WC5(Cquqd1I, v, p, w, s)
-                        +(yddagI[v][t] * yudagR[w][r] + yddagR[v][t] * yudagI[w][r]) * WC5(Cquqd1R, v, p, w, s)
-                        )
-                        -(
-                        + (ydR[s][w] * yuR[p][v] - ydI[s][w] * yuI[p][v]) * WC5(Cquqd1I, v, r, w, t)
-                        +(ydI[s][w] * yuR[p][v] + ydR[s][w] * yuI[p][v]) * WC5(Cquqd1R, v, r, w, t)
-                        )
-                        -(
-                        - (yddagR[w][t] * yudagR[v][r] - yddagI[w][t] * yudagI[v][r]) * WC5(Cquqd1I, v, p, w, s)
-                        +(yddagI[w][t] * yudagR[v][r] + yddagR[w][t] * yudagI[v][r]) * WC5(Cquqd1R, v, p, w, s)
-                        )
-                        + 0.5 * ((NC2 - 1.) / NC2)*(
-                        + (ydR[s][v] * yuR[p][w] - ydI[s][v] * yuI[p][w]) * WC5(Cquqd8I, v, r, w, t)
-                        +(ydI[s][v] * yuR[p][w] + ydR[s][v] * yuI[p][w]) * WC5(Cquqd8R, v, r, w, t)
-                        -(yddagR[v][t] * yudagR[w][r] - yddagI[v][t] * yudagI[w][r]) * WC5(Cquqd8I, v, p, w, s)
-                        +(yddagI[v][t] * yudagR[w][r] + yddagR[v][t] * yudagI[w][r]) * WC5(Cquqd8R, v, p, w, s)
-                        )
-                        - 2. * (
-                        + (yuR[p][v] * yudagR[w][r] - yuI[p][v] * yudagI[w][r]) * WC7I(Cqd1I, v, w, s, t)
-                        +(yuI[p][v] * yudagR[w][r] + yuR[p][v] * yudagI[w][r]) * WC7R(Cqd1R, v, w, s, t)
-                        )
-                        - 2. * (
-                        + (ydR[s][v] * yddagR[w][t] - ydI[s][v] * yddagI[w][t]) * WC7I(Cqu1I, v, w, p, r)
-                        +(ydI[s][v] * yddagR[w][t] + ydR[s][v] * yddagI[w][t]) * WC7R(Cqu1R, v, w, p, r)
-                        )
-                        //RGE 2 
-                        ;
-            }
-        }
-        f[c] *= loop_factor;
-        c ++;
-    }
-    //Cud8R
-    for (d = 0; d < DWC7R; d ++) {
-        p = WC7R_indices[d][0];
-        r = WC7R_indices[d][1];
-        s = WC7R_indices[d][2];
-        t = WC7R_indices[d][3];
-        f[c] =
-                + 4. * (ydyudR[s][r] * WC1(CHudR, p, t) - ydyudI[s][r] * WC1(CHudI, p, t))
-                + 4. * (yuyddR[p][t] * WC1(CHudR, r, s) + yuyddI[p][t] * WC1(CHudI, r, s))
-                //RGE 2
-                + 12. * (YuYd * g12 - g32 / NC) * WC7R(Cud8R, p, r, s, t)
-                + 12. * g32 * WC7R(Cud1R, p, r, s, t)
-                ; //RGE 3
-        for (v = 0; v < NG; v ++) {
-            w = v; //Necessary since RGE 3 uses w as summed index
-            f[c] +=
-                    + (guR[p][v] * WC7R(Cud8R, v, r, s, t) - guI[p][v] * WC7I(Cud8I, v, r, s, t))
-                    +(gdR[s][v] * WC7R(Cud8R, p, r, v, t) - gdI[s][v] * WC7I(Cud8I, p, r, v, t))
-                    +(WC7R(Cud8R, p, v, s, t) * guR[v][r] - WC7I(Cud8I, p, v, s, t) * guI[v][r])
-                    +(WC7R(Cud8R, p, r, s, v) * gdR[v][t] - WC7I(Cud8I, p, r, s, v) * gdI[v][t])
-                    //RGE 2
-                    + FOUR_THIRDS * g32 * delta[s][t]*(
-                    + WC6R(CuuR, p, w, w, r) + WC6R(CuuR, w, r, p, w)
-                    )
-                    + FOUR_THIRDS * g32 * delta[p][r]*(
-                    + WC6R(CddR, s, w, w, t) + WC6R(CddR, w, t, s, w)
-                    )
-                    + FOUR_THIRDS * g32 * WC7R(Cqu8R, w, w, p, r) * delta[s][t]
-                    + FOUR_THIRDS * g32 * WC7R(Cqd8R, w, w, s, t) * delta[p][r]
-                    + TWO_THIRDS * g32 * (
-                    + WC7R(Cud8R, p, r, w, w) * delta[s][t] + WC7R(Cud8R, w, w, s, t) * delta[p][r]
-                    )
-                    ; //RGE 3
-            for (w = 0; w < NG; w ++) {
-                f[c] += + 2. * (
-                        + (ydR[s][v] * yuR[p][w] - ydI[s][v] * yuI[p][w]) * WC5(Cquqd1R, v, r, w, t)
-                        -(ydI[s][v] * yuR[p][w] + ydR[s][v] * yuI[p][w]) * WC5(Cquqd1I, v, r, w, t)
-                        +(yddagR[v][t] * yudagR[w][r] - yddagI[v][t] * yudagI[w][r]) * WC5(Cquqd1R, v, p, w, s)
-                        +(yddagI[v][t] * yudagR[w][r] + yddagR[v][t] * yudagI[w][r]) * WC5(Cquqd1I, v, p, w, s)
-                        )
-                        - 2. * (
-                        + (yuR[p][v] * yudagR[w][r] - yuI[p][v] * yudagI[w][r]) * WC7R(Cqd8R, v, w, s, t)
-                        -(yuI[p][v] * yudagR[w][r] + yuR[p][v] * yudagI[w][r]) * WC7I(Cqd8I, v, w, s, t)
-                        )
-                        - 2. * (
-                        + (ydR[s][v] * yddagR[w][t] - ydI[s][v] * yddagI[w][t]) * WC7R(Cqu8R, v, w, p, r)
-                        -(ydI[s][v] * yddagR[w][t] + ydR[s][v] * yddagI[w][t]) * WC7I(Cqu8I, v, w, p, r)
-                        )
-                        -(1. / NC)*(
-                        + (ydR[s][v] * yuR[p][w] - ydI[s][v] * yuI[p][w]) * WC5(Cquqd8R, v, r, w, t)
-                        -(ydI[s][v] * yuR[p][w] + ydR[s][v] * yuI[p][w]) * WC5(Cquqd8I, v, r, w, t)
-                        +(yddagR[v][t] * yudagR[w][r] - yddagI[v][t] * yudagI[w][r]) * WC5(Cquqd8R, v, p, w, s)
-                        +(yddagI[v][t] * yudagR[w][r] + yddagR[v][t] * yudagI[w][r]) * WC5(Cquqd8I, v, p, w, s)
-                        )
-                        -(
-                        + (ydR[s][w] * yuR[p][v] - ydI[s][w] * yuI[p][v]) * WC5(Cquqd8R, v, r, w, t)
-                        - (ydI[s][w] * yuR[p][v] + ydR[s][w] * yuI[p][v]) * WC5(Cquqd8I, v, r, w, t)
-                        +(yddagR[w][t] * yudagR[v][r] - yddagI[w][t] * yudagI[v][r]) * WC5(Cquqd8R, v, p, w, s)
-                        +(yddagI[w][t] * yudagR[v][r] + yddagR[w][t] * yudagI[v][r]) * WC5(Cquqd8I, v, p, w, s)
-                        )
-                        ; //RGE 2
-            }
-        }
-        f[c] *= loop_factor;
-        c ++;
-    }
-    //Cud8I
-    for (d = 0; d < DWC7I; d ++) {
-        p = WC7I_indices[d][0];
-        r = WC7I_indices[d][1];
-        s = WC7I_indices[d][2];
-        t = WC7I_indices[d][3];
-        f[c] =
-                + 4. * (ydyudI[s][r] * WC1(CHudR, p, t) + ydyudR[s][r] * WC1(CHudI, p, t))
-                + 4. * (yuyddI[p][t] * WC1(CHudR, r, s) - yuyddR[p][t] * WC1(CHudI, r, s))
-                //RGE 2
-                + 12. * (YuYd * g12 - g32 / NC) * WC7I(Cud8I, p, r, s, t)
-                + 12. * g32 * WC7I(Cud1I, p, r, s, t)
-                ; //RGE 3
-        for (v = 0; v < NG; v ++) {
-            w = v; //Necessary since RGE 3 uses w as summed index
-            f[c] +=
-                    + (guI[p][v] * WC7R(Cud8R, v, r, s, t) + guR[p][v] * WC7I(Cud8I, v, r, s, t))
-                    +(gdI[s][v] * WC7R(Cud8R, p, r, v, t) + gdR[s][v] * WC7I(Cud8I, p, r, v, t))
-                    +(WC7R(Cud8R, p, v, s, t) * guI[v][r] + WC7I(Cud8I, p, v, s, t) * guR[v][r])
-                    +(WC7R(Cud8R, p, r, s, v) * gdI[v][t] + WC7I(Cud8I, p, r, s, v) * gdR[v][t])
-                    //RGE 2
-                    + FOUR_THIRDS * g32 * delta[s][t]*(
-                    + WC6I(CuuI, p, w, w, r) + WC6I(CuuI, w, r, p, w)
-                    )
-                    + FOUR_THIRDS * g32 * delta[p][r]*(
-                    + WC6I(CddI, s, w, w, t) + WC6I(CddI, w, t, s, w)
-                    )
-                    + FOUR_THIRDS * g32 * WC7I(Cqu8I, w, w, p, r) * delta[s][t]
-                    + FOUR_THIRDS * g32 * WC7I(Cqd8I, w, w, s, t) * delta[p][r]
-                    + TWO_THIRDS * g32 * (
-                    + WC7I(Cud8I, p, r, w, w) * delta[s][t] + WC7I(Cud8I, w, w, s, t) * delta[p][r]
-                    )
-                    ; //RGE 3
-            for (w = 0; w < NG; w ++) {
-                f[c] += + 2. * (
-                        + (ydR[s][v] * yuR[p][w] - ydI[s][v] * yuI[p][w]) * WC5(Cquqd1I, v, r, w, t)
-                        +(ydI[s][v] * yuR[p][w] + ydR[s][v] * yuI[p][w]) * WC5(Cquqd1R, v, r, w, t)
-                        -(yddagR[v][t] * yudagR[w][r] - yddagI[v][t] * yudagI[w][r]) * WC5(Cquqd1I, v, p, w, s)
-                        +(yddagI[v][t] * yudagR[w][r] + yddagR[v][t] * yudagI[w][r]) * WC5(Cquqd1R, v, p, w, s)
-                        )
-                        - 2. * (
-                        + (yuR[p][v] * yudagR[w][r] - yuI[p][v] * yudagI[w][r]) * WC7I(Cqd8I, v, w, s, t)
-                        +(yuI[p][v] * yudagR[w][r] + yuR[p][v] * yudagI[w][r]) * WC7R(Cqd8R, v, w, s, t)
-                        )
-                        - 2. * (
-                        + (ydR[s][v] * yddagR[w][t] - ydI[s][v] * yddagI[w][t]) * WC7I(Cqu8I, v, w, p, r)
-                        +(ydI[s][v] * yddagR[w][t] + ydR[s][v] * yddagI[w][t]) * WC7R(Cqu8R, v, w, p, r)
-                        )
-                        -(1. / NC)*(
-                        + (ydR[s][v] * yuR[p][w] - ydI[s][v] * yuI[p][w]) * WC5(Cquqd8I, v, r, w, t)
-                        +(ydI[s][v] * yuR[p][w] + ydR[s][v] * yuI[p][w]) * WC5(Cquqd8R, v, r, w, t)
-                        -(yddagR[v][t] * yudagR[w][r] - yddagI[v][t] * yudagI[w][r]) * WC5(Cquqd8I, v, p, w, s)
-                        +(yddagI[v][t] * yudagR[w][r] + yddagR[v][t] * yudagI[w][r]) * WC5(Cquqd8R, v, p, w, s)
-                        )
-                        -(
-                        + (ydR[s][w] * yuR[p][v] - ydI[s][w] * yuI[p][v]) * WC5(Cquqd8I, v, r, w, t)
-                        + (ydI[s][w] * yuR[p][v] + ydR[s][w] * yuI[p][v]) * WC5(Cquqd8R, v, r, w, t)
-                        -(yddagR[w][t] * yudagR[v][r] - yddagI[w][t] * yudagI[v][r]) * WC5(Cquqd8I, v, p, w, s)
-                        +(yddagI[w][t] * yudagR[v][r] + yddagR[w][t] * yudagI[v][r]) * WC5(Cquqd8R, v, p, w, s)
-                        )
-                        ; //RGE 2
-
-            }
-        }
-        f[c] *= loop_factor;
-        c ++;
-    }
-
-
-
-    //----------------------RGE SMEFT class 8_LLRR----------------------
-
-    //CleR
-    for (d = 0; d < DWC7R; d ++) {
-        p = WC7R_indices[d][0];
-        r = WC7R_indices[d][1];
-        s = WC7R_indices[d][2];
-        t = WC7R_indices[d][3];
-        f[c] =
-                + (yeR[s][r] * xieR[p][t] - yeI[s][r] * xieI[p][t])
-                +(yedagR[p][t] * xieR[r][s] + yedagI[p][t] * xieI[r][s])
-                -(yedyeR[p][r] * WC2R(CHeR, s, t) - yedyeI[p][r] * WC2I(CHeI, s, t))
-                + 2. * (geR[s][t] * WC2R(CHl1R, p, r) - geI[s][t] * WC2I(CHl1I, p, r))
-                //RGE 2
-                + FOUR_THIRDS * g12 * YhYl * WC2R(CHeR, s, t) * delta[p][r]
-                + FOUR_THIRDS * g12 * YhYe * WC2R(CHl1R, p, r) * delta[s][t]
-                - 12. * YeYl * g12 * WC7R(CleR, p, r, s, t)
-                ; //RGE 3
-        for (v = 0; v < NG; v ++) {
-            w = v; //Necessary since RGE 3 uses w as summed index
-            f[c] +=
-                    + (glR[p][v] * WC7R(CleR, v, r, s, t) - glI[p][v] * WC7I(CleI, v, r, s, t))
-                    +(geR[s][v] * WC7R(CleR, p, r, v, t) - geI[s][v] * WC7I(CleI, p, r, v, t))
-                    +(WC7R(CleR, p, v, s, t) * glR[v][r] - WC7I(CleI, p, v, s, t) * glI[v][r])
-                    +(WC7R(CleR, p, r, s, v) * geR[v][t] - WC7I(CleI, p, r, s, v) * geI[v][t])
-                    //RGE 2
-                    + EIGHT_THIRDS * g12 * YeYl * delta[s][t]*(
-                    + WC6R(CllR, p, r, w, w) + WC6R(CllR, w, w, p, r)
-                    )
-                    + FOUR_THIRDS * g12 * YeYl * delta[s][t]*(
-                    + WC6R(CllR, p, w, w, r) + WC6R(CllR, w, r, p, w)
-                    )
-                    + EIGHT_THIRDS * g12 * NC * YeYq * WC7R(Clq1R, p, r, w, w) * delta[s][t]
-                    + EIGHT_THIRDS * g12 * NC * YlYq * WC7R(CqeR, w, w, s, t) * delta[p][r]
-                    + FOUR_THIRDS * g12 * Ye2 * WC7R(CleR, p, r, w, w) * delta[s][t]
-                    + EIGHT_THIRDS * g12 * Yl2 * WC7R(CleR, w, w, s, t) * delta[p][r]
-                    + FOUR_THIRDS * g12 * NC * YuYe * WC7R(CluR, p, r, w, w) * delta[s][t]
-                    + FOUR_THIRDS * g12 * NC * YdYe * WC7R(CldR, p, r, w, w) * delta[s][t]
-                    + FOUR_THIRDS * g12 * NC * YuYl * WC7R(CeuR, s, t, w, w) * delta[p][r]
-                    + FOUR_THIRDS * g12 * NC * YdYl * WC7R(CedR, s, t, w, w) * delta[p][r]
-                    + FOUR_THIRDS * g12 * YeYl * delta[p][r]* (
-                    + WC8R(CeeR, s, t, w, w) + WC8R(CeeR, s, w, w, t)
-                    + WC8R(CeeR, w, t, s, w) + WC8R(CeeR, w, w, s, t)
-                    )
-                    ; //RGE 3
-            for (w = 0; w < NG; w ++) {
-                f[c] +=
-                        - (
-                        + (yedagR[p][v] * yeR[w][r] - yedagI[p][v] * yeI[w][r]) * WC8R(CeeR, v, t, s, w)
-                        -(yedagI[p][v] * yeR[w][r] + yedagR[p][v] * yeI[w][r]) * WC8I(CeeI, v, t, s, w)
-                        )
-                        -(
-                        + (yedagR[p][w] * yeR[v][r] - yedagI[p][w] * yeI[v][r]) * WC8R(CeeR, w, t, s, v)
-                        -(yedagI[p][w] * yeR[v][r] + yedagR[p][w] * yeI[v][r]) * WC8I(CeeI, w, t, s, v)
-                        )
-                        - 2. * (
-                        + (yedagR[p][v] * yeR[w][r] - yedagI[p][v] * yeI[w][r]) * WC8R(CeeR, v, w, s, t)
-                        -(yedagI[p][v] * yeR[w][r] + yedagR[p][v] * yeI[w][r]) * WC8I(CeeI, v, w, s, t)
-                        )
-                        +(
-                        + (yedagR[p][w] * yeR[s][v] - yedagI[p][w] * yeI[s][v]) * WC7R(CleR, v, r, w, t)
-                        -(yedagI[p][w] * yeR[s][v] + yedagR[p][w] * yeI[s][v]) * WC7I(CleI, v, r, w, t)
-                        )
-                        -(
-                        + (yedagR[w][t] * yeR[s][v] - yedagI[w][t] * yeI[s][v]) * WC6R(CllR, p, w, v, r)
-                        -(yedagI[w][t] * yeR[s][v] + yedagR[w][t] * yeI[s][v]) * WC6I(CllI, p, w, v, r)
-                        )
-                        -(
-                        + (yedagR[v][t] * yeR[s][w] - yedagI[v][t] * yeI[s][w]) * WC6R(CllR, p, v, w, r)
-                        -(yedagI[v][t] * yeR[s][w] + yedagR[v][t] * yeI[s][w]) * WC6I(CllI, p, v, w, r)
-                        )
-                        - 4. * (
-                        + (yedagR[w][t] * yeR[s][v] - yedagI[w][t] * yeI[s][v]) * WC6R(CllR, p, r, v, w)
-                        -(yedagI[w][t] * yeR[s][v] + yedagR[w][t] * yeI[s][v]) * WC6I(CllI, p, r, v, w)
-                        )
-                        +(
-                        + (yedagR[v][t] * yeR[w][r] - yedagI[v][t] * yeI[w][r]) * WC7R(CleR, p, v, s, w)
-                        -(yedagI[v][t] * yeR[w][r] + yedagR[v][t] * yeI[w][r]) * WC7I(CleI, p, v, s, w)
-                        )
-                        //RGE 2
-                        ;
-            }
-        }
-        f[c] *= loop_factor;
-        c ++;
-    }
-    //CleI
-    for (d = 0; d < DWC7I; d ++) {
-        p = WC7I_indices[d][0];
-        r = WC7I_indices[d][1];
-        s = WC7I_indices[d][2];
-        t = WC7I_indices[d][3];
-        f[c] =
-                + (yeI[s][r] * xieR[p][t] + yeR[s][r] * xieI[p][t])
-                +(yedagI[p][t] * xieR[r][s] - yedagR[p][t] * xieI[r][s])
-                -(yedyeI[p][r] * WC2R(CHeR, s, t) + yedyeR[p][r] * WC2I(CHeI, s, t))
-                + 2. * (geI[s][t] * WC2R(CHl1R, p, r) + geR[s][t] * WC2I(CHl1I, p, r))
-                //RGE 2
-                + FOUR_THIRDS * g12 * YhYl * WC2I(CHeI, s, t) * delta[p][r]
-                + FOUR_THIRDS * g12 * YhYe * WC2I(CHl1I, p, r) * delta[s][t]
-                - 12. * YeYl * g12 * WC7I(CleI, p, r, s, t)
-                ; //RGE 3
-        for (v = 0; v < NG; v ++) {
-            w = v; //Necessary since RGE 3 uses w as summed index
-            f[c] +=
-                    + (glI[p][v] * WC7R(CleR, v, r, s, t) + glR[p][v] * WC7I(CleI, v, r, s, t))
-                    +(geI[s][v] * WC7R(CleR, p, r, v, t) + geR[s][v] * WC7I(CleI, p, r, v, t))
-                    +(WC7R(CleR, p, v, s, t) * glI[v][r] + WC7I(CleI, p, v, s, t) * glR[v][r])
-                    +(WC7R(CleR, p, r, s, v) * geI[v][t] + WC7I(CleI, p, r, s, v) * geR[v][t])
-                    //RGE 2
-                    + EIGHT_THIRDS * g12 * YeYl * delta[s][t]*(
-                    + WC6I(CllI, p, r, w, w) + WC6I(CllI, w, w, p, r)
-                    )
-                    + FOUR_THIRDS * g12 * YeYl * delta[s][t]*(
-                    + WC6I(CllI, p, w, w, r) + WC6I(CllI, w, r, p, w)
-                    )
-                    + EIGHT_THIRDS * g12 * NC * YeYq * WC7I(Clq1I, p, r, w, w) * delta[s][t]
-                    + EIGHT_THIRDS * g12 * NC * YlYq * WC7I(CqeI, w, w, s, t) * delta[p][r]
-                    + FOUR_THIRDS * g12 * Ye2 * WC7I(CleI, p, r, w, w) * delta[s][t]
-                    + EIGHT_THIRDS * g12 * Yl2 * WC7I(CleI, w, w, s, t) * delta[p][r]
-                    + FOUR_THIRDS * g12 * NC * YuYe * WC7I(CluI, p, r, w, w) * delta[s][t]
-                    + FOUR_THIRDS * g12 * NC * YdYe * WC7I(CldI, p, r, w, w) * delta[s][t]
-                    + FOUR_THIRDS * g12 * NC * YuYl * WC7I(CeuI, s, t, w, w) * delta[p][r]
-                    + FOUR_THIRDS * g12 * NC * YdYl * WC7I(CedI, s, t, w, w) * delta[p][r]
-                    + FOUR_THIRDS * g12 * YeYl * delta[p][r]* (
-                    + WC8I(CeeI, s, t, w, w) + WC8I(CeeI, s, w, w, t)
-                    + WC8I(CeeI, w, t, s, w) + WC8I(CeeI, w, w, s, t)
-                    )
-                    ; //RGE 3
-
-            for (w = 0; w < NG; w ++) {
-                f[c] += - (
-                        + (yedagR[p][v] * yeR[w][r] - yedagI[p][v] * yeI[w][r]) * WC8I(CeeI, v, t, s, w)
-                        +(yedagI[p][v] * yeR[w][r] + yedagR[p][v] * yeI[w][r]) * WC8R(CeeR, v, t, s, w)
-                        )
-                        -(
-                        + (yedagR[p][w] * yeR[v][r] - yedagI[p][w] * yeI[v][r]) * WC8I(CeeI, w, t, s, v)
-                        +(yedagI[p][w] * yeR[v][r] + yedagR[p][w] * yeI[v][r]) * WC8R(CeeR, w, t, s, v)
-                        )
-                        - 2. * (
-                        + (yedagR[p][v] * yeR[w][r] - yedagI[p][v] * yeI[w][r]) * WC8I(CeeI, v, w, s, t)
-                        +(yedagI[p][v] * yeR[w][r] + yedagR[p][v] * yeI[w][r]) * WC8R(CeeR, v, w, s, t)
-                        )
-                        +(
-                        + (yedagR[p][w] * yeR[s][v] - yedagI[p][w] * yeI[s][v]) * WC7I(CleI, v, r, w, t)
-                        +(yedagI[p][w] * yeR[s][v] + yedagR[p][w] * yeI[s][v]) * WC7R(CleR, v, r, w, t)
-                        )
-                        -(
-                        + (yedagR[w][t] * yeR[s][v] - yedagI[w][t] * yeI[s][v]) * WC6I(CllI, p, w, v, r)
-                        +(yedagI[w][t] * yeR[s][v] + yedagR[w][t] * yeI[s][v]) * WC6R(CllR, p, w, v, r)
-                        )
-                        -(
-                        + (yedagR[v][t] * yeR[s][w] - yedagI[v][t] * yeI[s][w]) * WC6I(CllI, p, v, w, r)
-                        +(yedagI[v][t] * yeR[s][w] + yedagR[v][t] * yeI[s][w]) * WC6R(CllR, p, v, w, r)
-                        )
-                        - 4. * (
-                        + (yedagR[w][t] * yeR[s][v] - yedagI[w][t] * yeI[s][v]) * WC6I(CllI, p, r, v, w)
-                        +(yedagI[w][t] * yeR[s][v] + yedagR[w][t] * yeI[s][v]) * WC6R(CllR, p, r, v, w)
-                        )
-                        +(
-                        + (yedagR[v][t] * yeR[w][r] - yedagI[v][t] * yeI[w][r]) * WC7I(CleI, p, v, s, w)
-                        +(yedagI[v][t] * yeR[w][r] + yedagR[v][t] * yeI[w][r]) * WC7R(CleR, p, v, s, w)
-                        )
-                        //RGE 2
-                        ;
-            }
-        }
-        f[c] *= loop_factor;
-        c ++;
-    }
-
-
-
-
-    //CluR
-    for (d = 0; d < DWC7R; d ++) {
-        p = WC7R_indices[d][0];
-        r = WC7R_indices[d][1];
-        s = WC7R_indices[d][2];
-        t = WC7R_indices[d][3];
-        f[c] =
-                - (yedyeR[p][r] * WC2R(CHuR, s, t) - yedyeI[p][r] * WC2I(CHuI, s, t))
-                - 2. * (guR[s][t] * WC2R(CHl1R, p, r) - guI[s][t] * WC2I(CHl1I, p, r))
-                //RGE 2
-                + FOUR_THIRDS * g12 * YhYl * WC2R(CHuR, s, t) * delta[p][r]
-                + FOUR_THIRDS * g12 * YhYu * WC2R(CHl1R, p, r) * delta[s][t]
-                - 12. * g12 * YuYl * WC7R(CluR, p, r, s, t)
-                ; //RGE 3
-
-        for (v = 0; v < NG; v ++) {
-            w = v; //Necessary since RGE 3 uses w as summed index
-            f[c] +=
-                    + (glR[p][v] * WC7R(CluR, v, r, s, t) - glI[p][v] * WC7I(CluI, v, r, s, t))
-                    +(guR[s][v] * WC7R(CluR, p, r, v, t) - guI[s][v] * WC7I(CluI, p, r, v, t))
-                    +(WC7R(CluR, p, v, s, t) * glR[v][r] - WC7I(CluI, p, v, s, t) * glI[v][r])
-                    +(WC7R(CluR, p, r, s, v) * guR[v][t] - WC7I(CluI, p, r, s, v) * guI[v][t])
-                    //RGE 2
-                    + EIGHT_THIRDS * g12 * YuYl * delta[s][t]*(
-                    + WC6R(CllR, p, r, w, w) + WC6R(CllR, w, w, p, r)
-                    )
-                    + FOUR_THIRDS * g12 * YuYl * delta[s][t]*(
-                    + WC6R(CllR, p, w, w, r) + WC6R(CllR, w, r, p, w)
-                    )
-                    + EIGHT_THIRDS * g12 * NC * YuYq * WC7R(Clq1R, p, r, w, w) * delta[s][t]
-                    + EIGHT_THIRDS * g12 * NC * YlYq * WC7R(Cqu1R, w, w, s, t) * delta[p][r]
-                    + FOUR_THIRDS * g12 * NC * Yu2 * WC7R(CluR, p, r, w, w) * delta[s][t]
-                    + EIGHT_THIRDS * g12 * Yl2 * WC7R(CluR, w, w, s, t) * delta[p][r]
-                    + FOUR_THIRDS * g12 * NC * YuYd * WC7R(CldR, p, r, w, w) * delta[s][t]
-                    + FOUR_THIRDS * g12 * YuYe * WC7R(CleR, p, r, w, w) * delta[s][t]
-                    + FOUR_THIRDS * g12 * NC * YdYl * WC7R(Cud1R, s, t, w, w) * delta[p][r]
-                    + FOUR_THIRDS * g12 * YeYl * WC7R(CeuR, w, w, s, t) * delta[p][r]
-                    + FOUR_THIRDS * g12 * NC * YuYl * delta[p][r]* (
-                    + WC6R(CuuR, s, t, w, w) + WC6R(CuuR, w, w, s, t)
-                    )
-                    + FOUR_THIRDS * g12 * YuYl * delta[p][r]* (
-                    + WC6R(CuuR, s, w, w, t) + WC6R(CuuR, w, t, s, w)
-                    )
-                    ; //RGE 3
-            for (w = 0; w < NG; w ++) {
-                f[c] +=
-                        - 0.5 * (
-                        + (yeR[v][r] * yuR[s][w] - yeI[v][r] * yuI[s][w]) * WC5(Clequ1R, p, v, w, t)
-                        -(yeI[v][r] * yuR[s][w] + yeR[v][r] * yuI[s][w]) * WC5(Clequ1I, p, v, w, t)
-                        +(yedagR[p][v] * yudagR[w][t] - yedagI[p][v] * yudagI[w][t]) * WC5(Clequ1R, r, v, w, s)
-                        +(yedagI[p][v] * yudagR[w][t] + yedagR[p][v] * yudagI[w][t]) * WC5(Clequ1I, r, v, w, s)
-                        )
-                        - 2. * (
-                        + (yuR[s][v] * yudagR[w][t] - yuI[s][v] * yudagI[w][t]) * WC7R(Clq1R, p, r, v, w)
-                        -(yuI[s][v] * yudagR[w][t] + yuR[s][v] * yudagI[w][t]) * WC7I(Clq1I, p, r, v, w)
-                        )
-                        - 6. * (
-                        + (yeR[v][r] * yuR[s][w] - yeI[v][r] * yuI[s][w]) * WC5(Clequ3R, p, v, w, t)
-                        -(yeI[v][r] * yuR[s][w] + yeR[v][r] * yuI[s][w]) * WC5(Clequ3I, p, v, w, t)
-                        +(yedagR[p][v] * yudagR[w][t] - yedagI[p][v] * yudagI[w][t]) * WC5(Clequ3R, r, v, w, s)
-                        +(yedagI[p][v] * yudagR[w][t] + yedagR[p][v] * yudagI[w][t]) * WC5(Clequ3I, r, v, w, s)
-                        )
-                        -(
-                        + (yeR[w][r] * yedagR[p][v] - yeI[w][r] * yedagI[p][v]) * WC7R(CeuR, v, w, s, t)
-                        -(yeI[w][r] * yedagR[p][v] + yeR[w][r] * yedagI[p][v]) * WC7I(CeuI, v, w, s, t)
-                        )
-                        ; //RGE 2
-            }
-        }
-        f[c] *= loop_factor;
-        c ++;
-    }
-    //CluI
-    for (d = 0; d < DWC7I; d ++) {
-        p = WC7I_indices[d][0];
-        r = WC7I_indices[d][1];
-        s = WC7I_indices[d][2];
-        t = WC7I_indices[d][3];
-        f[c] =
-                - (yedyeI[p][r] * WC2R(CHuR, s, t) + yedyeR[p][r] * WC2I(CHuI, s, t))
-                - 2. * (guI[s][t] * WC2R(CHl1R, p, r) + guR[s][t] * WC2I(CHl1I, p, r))
-                //RGE 2
-                + FOUR_THIRDS * g12 * YhYl * WC2I(CHuI, s, t) * delta[p][r]
-                + FOUR_THIRDS * g12 * YhYu * WC2I(CHl1I, p, r) * delta[s][t]
-                - 12. * g12 * YuYl * WC7I(CluI, p, r, s, t)
-                ; //RGE 3
-
-        for (v = 0; v < NG; v ++) {
-            w = v; //Necessary since RGE 3 uses w as summed index
-            f[c] +=
-                    + (glI[p][v] * WC7R(CluR, v, r, s, t) + glR[p][v] * WC7I(CluI, v, r, s, t))
-                    +(guI[s][v] * WC7R(CluR, p, r, v, t) + guR[s][v] * WC7I(CluI, p, r, v, t))
-                    +(WC7R(CluR, p, v, s, t) * glI[v][r] + WC7I(CluI, p, v, s, t) * glR[v][r])
-                    +(WC7R(CluR, p, r, s, v) * guI[v][t] + WC7I(CluI, p, r, s, v) * guR[v][t])
-                    //RGE 2
-                    + EIGHT_THIRDS * g12 * YuYl * delta[s][t]*(
-                    + WC6I(CllI, p, r, w, w) + WC6I(CllI, w, w, p, r)
-                    )
-                    + FOUR_THIRDS * g12 * YuYl * delta[s][t]*(
-                    + WC6I(CllI, p, w, w, r) + WC6I(CllI, w, r, p, w)
-                    )
-                    + EIGHT_THIRDS * g12 * NC * YuYq * WC7I(Clq1I, p, r, w, w) * delta[s][t]
-                    + EIGHT_THIRDS * g12 * NC * YlYq * WC7I(Cqu1I, w, w, s, t) * delta[p][r]
-                    + FOUR_THIRDS * g12 * NC * Yu2 * WC7I(CluI, p, r, w, w) * delta[s][t]
-                    + EIGHT_THIRDS * g12 * Yl2 * WC7I(CluI, w, w, s, t) * delta[p][r]
-                    + FOUR_THIRDS * g12 * NC * YuYd * WC7I(CldI, p, r, w, w) * delta[s][t]
-                    + FOUR_THIRDS * g12 * YuYe * WC7I(CleI, p, r, w, w) * delta[s][t]
-                    + FOUR_THIRDS * g12 * NC * YdYl * WC7I(Cud1I, s, t, w, w) * delta[p][r]
-                    + FOUR_THIRDS * g12 * YeYl * WC7I(CeuI, w, w, s, t) * delta[p][r]
-                    + FOUR_THIRDS * g12 * NC * YuYl * delta[p][r]* (
-                    + WC6I(CuuI, s, t, w, w) + WC6I(CuuI, w, w, s, t)
-                    )
-                    + FOUR_THIRDS * g12 * YuYl * delta[p][r]* (
-                    + WC6I(CuuI, s, w, w, t) + WC6I(CuuI, w, t, s, w)
-                    )
-                    ; //RGE 3
-            for (w = 0; w < NG; w ++) {
-                f[c] +=
-                        - 0.5 * (
-                        + (yeR[v][r] * yuR[s][w] - yeI[v][r] * yuI[s][w]) * WC5(Clequ1I, p, v, w, t)
-                        +(yeI[v][r] * yuR[s][w] + yeR[v][r] * yuI[s][w]) * WC5(Clequ1R, p, v, w, t)
-                        -(yedagR[p][v] * yudagR[w][t] - yedagI[p][v] * yudagI[w][t]) * WC5(Clequ1I, r, v, w, s)
-                        +(yedagI[p][v] * yudagR[w][t] + yedagR[p][v] * yudagI[w][t]) * WC5(Clequ1R, r, v, w, s)
-                        )
-                        - 2. * (
-                        + (yuR[s][v] * yudagR[w][t] - yuI[s][v] * yudagI[w][t]) * WC7I(Clq1I, p, r, v, w)
-                        +(yuI[s][v] * yudagR[w][t] + yuR[s][v] * yudagI[w][t]) * WC7R(Clq1R, p, r, v, w)
-                        )
-                        - 6. * (
-                        + (yeR[v][r] * yuR[s][w] - yeI[v][r] * yuI[s][w]) * WC5(Clequ3I, p, v, w, t)
-                        +(yeI[v][r] * yuR[s][w] + yeR[v][r] * yuI[s][w]) * WC5(Clequ3R, p, v, w, t)
-                        -(yedagR[p][v] * yudagR[w][t] - yedagI[p][v] * yudagI[w][t]) * WC5(Clequ3I, r, v, w, s)
-                        +(yedagI[p][v] * yudagR[w][t] + yedagR[p][v] * yudagI[w][t]) * WC5(Clequ3R, r, v, w, s)
-                        )
-                        -(
-                        + (yeR[w][r] * yedagR[p][v] - yeI[w][r] * yedagI[p][v]) * WC7I(CeuI, v, w, s, t)
-                        +(yeI[w][r] * yedagR[p][v] + yeR[w][r] * yedagI[p][v]) * WC7R(CeuR, v, w, s, t)
-                        )
-                        ; //RGE 2
-            }
-        }
-        f[c] *= loop_factor;
-        c ++;
-    }
-
-    //CldR
-    for (d = 0; d < DWC7R; d ++) {
-        p = WC7R_indices[d][0];
-        r = WC7R_indices[d][1];
-        s = WC7R_indices[d][2];
-        t = WC7R_indices[d][3];
-        f[c] =
-                - (yedyeR[p][r] * WC2R(CHdR, s, t) - yedyeI[p][r] * WC2I(CHdI, s, t))
-                + 2. * (gdR[s][t] * WC2R(CHl1R, p, r) - gdI[s][t] * WC2I(CHl1I, p, r))
-                //RGE 2
-                + FOUR_THIRDS * g12 * YhYl * WC2R(CHdR, s, t) * delta[p][r]
-                + FOUR_THIRDS * g12 * YhYd * WC2R(CHl1R, p, r) * delta[s][t]
-                - 12. * g12 * YdYl * WC7R(CldR, p, r, s, t)
-                ; //RGE 3
-        for (v = 0; v < NG; v ++) {
-            w = v; //Necessary since RGE 3 uses w as summed index
-            f[c] +=
-                    + (glR[p][v] * WC7R(CldR, v, r, s, t) - glI[p][v] * WC7I(CldI, v, r, s, t))
-                    +(gdR[s][v] * WC7R(CldR, p, r, v, t) - gdI[s][v] * WC7I(CldI, p, r, v, t))
-                    +(WC7R(CldR, p, v, s, t) * glR[v][r] - WC7I(CldI, p, v, s, t) * glI[v][r])
-                    +(WC7R(CldR, p, r, s, v) * gdR[v][t] - WC7I(CldI, p, r, s, v) * gdI[v][t])
-                    //RGE 2
-                    + EIGHT_THIRDS * g12 * YdYl * delta[s][t]*(
-                    + WC6R(CllR, p, r, w, w) + WC6R(CllR, w, w, p, r)
-                    )
-                    + FOUR_THIRDS * g12 * YdYl * delta[s][t]*(
-                    + WC6R(CllR, p, w, w, r) + WC6R(CllR, w, r, p, w)
-                    )
-                    + EIGHT_THIRDS * g12 * NC * YdYq * WC7R(Clq1R, p, r, w, w) * delta[s][t]
-                    + EIGHT_THIRDS * g12 * NC * YlYq * WC7R(Cqd1R, w, w, s, t) * delta[p][r]
-                    + FOUR_THIRDS * g12 * NC * Yd2 * WC7R(CldR, p, r, w, w) * delta[s][t]
-                    + EIGHT_THIRDS * g12 * Yl2 * WC7R(CldR, w, w, s, t) * delta[p][r]
-                    + FOUR_THIRDS * g12 * NC * YuYd * WC7R(CluR, p, r, w, w) * delta[s][t]
-                    + FOUR_THIRDS * g12 * YdYe * WC7R(CleR, p, r, w, w) * delta[s][t]
-                    + FOUR_THIRDS * g12 * NC * YuYl * WC7R(Cud1R, w, w, s, t) * delta[p][r]
-                    + FOUR_THIRDS * g12 * YeYl * WC7R(CedR, w, w, s, t) * delta[p][r]
-                    + FOUR_THIRDS * g12 * NC * YdYl * delta[p][r]*(
-                    + WC6R(CddR, s, t, w, w) + WC6R(CddR, w, w, s, t)
-                    )
-                    + FOUR_THIRDS * g12 * YdYl * delta[p][r]*(
-                    + WC6R(CddR, s, w, w, t) + WC6R(CddR, w, t, s, w)
-                    )
-                    ; //RGE 3
-            for (w = 0; w < NG; w ++) {
-                f[c] +=
-                        - 0.5 * (
-                        + (yeR[v][r] * yddagR[w][t] - yeI[v][r] * yddagI[w][t]) * WC5(CledqR, p, v, s, w)
-                        -(yeI[v][r] * yddagR[w][t] + yeR[v][r] * yddagI[w][t]) * WC5(CledqI, p, v, s, w)
-                        +(yedagR[p][v] * ydR[s][w] - yedagI[p][v] * ydI[s][w]) * WC5(CledqR, r, v, t, w)
-                        +(yedagI[p][v] * ydR[s][w] + yedagR[p][v] * ydI[s][w]) * WC5(CledqI, r, v, t, w)
-                        )
-                        - 2. * (
-                        + (ydR[s][v] * yddagR[w][t] - ydI[s][v] * yddagI[w][t]) * WC7R(Clq1R, p, r, v, w)
-                        -(ydI[s][v] * yddagR[w][t] + ydR[s][v] * yddagI[w][t]) * WC7I(Clq1I, p, r, v, w)
-                        )
-                        - (
-                        + (yeR[w][r] * yedagR[p][v] - yeI[w][r] * yedagI[p][v]) * WC7R(CedR, v, w, s, t)
-                        -(yeI[w][r] * yedagR[p][v] + yeR[w][r] * yedagI[p][v]) * WC7I(CedI, v, w, s, t)
-                        )
-
-                        ; //RGE 2
-            }
-        }
-        f[c] *= loop_factor;
-        c ++;
-    }
-    //CldI
-    for (d = 0; d < DWC7I; d ++) {
-        p = WC7I_indices[d][0];
-        r = WC7I_indices[d][1];
-        s = WC7I_indices[d][2];
-        t = WC7I_indices[d][3];
-        f[c] =
-                - (yedyeI[p][r] * WC2R(CHdR, s, t) + yedyeR[p][r] * WC2I(CHdI, s, t))
-                + 2. * (gdI[s][t] * WC2R(CHl1R, p, r) + gdR[s][t] * WC2I(CHl1I, p, r))
-                //RGE 2
-                + FOUR_THIRDS * g12 * YhYl * WC2I(CHdI, s, t) * delta[p][r]
-                + FOUR_THIRDS * g12 * YhYd * WC2I(CHl1I, p, r) * delta[s][t]
-                - 12. * g12 * YdYl * WC7I(CldI, p, r, s, t)
-                ; //RGE 3
-        for (v = 0; v < NG; v ++) {
-            w = v; //Necessary since RGE 3 uses w as summed index
-            f[c] +=
-                    + (glI[p][v] * WC7R(CldR, v, r, s, t) + glR[p][v] * WC7I(CldI, v, r, s, t))
-                    +(gdI[s][v] * WC7R(CldR, p, r, v, t) + gdR[s][v] * WC7I(CldI, p, r, v, t))
-                    +(WC7R(CldR, p, v, s, t) * glI[v][r] + WC7I(CldI, p, v, s, t) * glR[v][r])
-                    +(WC7R(CldR, p, r, s, v) * gdI[v][t] + WC7I(CldI, p, r, s, v) * gdR[v][t])
-                    //RGE 2
-                    + EIGHT_THIRDS * g12 * YdYl * delta[s][t]*(
-                    + WC6I(CllI, p, r, w, w) + WC6I(CllI, w, w, p, r)
-                    )
-                    + FOUR_THIRDS * g12 * YdYl * delta[s][t]*(
-                    + WC6I(CllI, p, w, w, r) + WC6I(CllI, w, r, p, w)
-                    )
-                    + EIGHT_THIRDS * g12 * NC * YdYq * WC7I(Clq1I, p, r, w, w) * delta[s][t]
-                    + EIGHT_THIRDS * g12 * NC * YlYq * WC7I(Cqd1I, w, w, s, t) * delta[p][r]
-                    + FOUR_THIRDS * g12 * NC * Yd2 * WC7I(CldI, p, r, w, w) * delta[s][t]
-                    + EIGHT_THIRDS * g12 * Yl2 * WC7I(CldI, w, w, s, t) * delta[p][r]
-                    + FOUR_THIRDS * g12 * NC * YuYd * WC7I(CluI, p, r, w, w) * delta[s][t]
-                    + FOUR_THIRDS * g12 * YdYe * WC7I(CleI, p, r, w, w) * delta[s][t]
-                    + FOUR_THIRDS * g12 * NC * YuYl * WC7I(Cud1I, w, w, s, t) * delta[p][r]
-                    + FOUR_THIRDS * g12 * YeYl * WC7I(CedI, w, w, s, t) * delta[p][r]
-                    + FOUR_THIRDS * g12 * NC * YdYl * delta[p][r]*(
-                    + WC6I(CddI, s, t, w, w) + WC6I(CddI, w, w, s, t)
-                    )
-                    + FOUR_THIRDS * g12 * YdYl * delta[p][r]*(
-                    + WC6I(CddI, s, w, w, t) + WC6I(CddI, w, t, s, w)
-                    )
-                    ; //RGE 3
-            for (w = 0; w < NG; w ++) {
-                f[c] +=
-                        - 0.5 * (
-                        + (yeR[v][r] * yddagR[w][t] - yeI[v][r] * yddagI[w][t]) * WC5(CledqI, p, v, s, w)
-                        +(yeI[v][r] * yddagR[w][t] + yeR[v][r] * yddagI[w][t]) * WC5(CledqR, p, v, s, w)
-                        -(yedagR[p][v] * ydR[s][w] - yedagI[p][v] * ydI[s][w]) * WC5(CledqI, r, v, t, w)
-                        +(yedagI[p][v] * ydR[s][w] + yedagR[p][v] * ydI[s][w]) * WC5(CledqR, r, v, t, w)
-                        )
-                        - 2. * (
-                        + (ydR[s][v] * yddagR[w][t] - ydI[s][v] * yddagI[w][t]) * WC7I(Clq1I, p, r, v, w)
-                        +(ydI[s][v] * yddagR[w][t] + ydR[s][v] * yddagI[w][t]) * WC7R(Clq1R, p, r, v, w)
-                        )
-                        - (
-                        + (yeR[w][r] * yedagR[p][v] - yeI[w][r] * yedagI[p][v]) * WC7I(CedI, v, w, s, t)
-                        +(yeI[w][r] * yedagR[p][v] + yeR[w][r] * yedagI[p][v]) * WC7R(CedR, v, w, s, t)
-                        )
-
-                        ; //RGE 2
-            }
-        }
-        f[c] *= loop_factor;
-        c ++;
-    }
-
-
-    //CqeR
-    for (d = 0; d < DWC7R; d ++) {
-        p = WC7R_indices[d][0];
-        r = WC7R_indices[d][1];
-        s = WC7R_indices[d][2];
-        t = WC7R_indices[d][3];
-        f[c] = (
-                + (yudyuR[p][r] - yddydR[p][r]) * WC2R(CHeR, s, t)
-                -(yudyuI[p][r] - yddydI[p][r]) * WC2I(CHeI, s, t)
-                )
-                + 2. * (geR[s][t] * WC2R(CHq1R, p, r) - geI[s][t] * WC2I(CHq1I, p, r))
-                //RGE 2
-                + FOUR_THIRDS * g12 * YhYq * WC2R(CHeR, s, t) * delta[p][r]
-                + FOUR_THIRDS * g12 * YhYe * WC2R(CHq1R, p, r) * delta[s][t]
-                - 12. * YeYq * g12 * WC7R(CqeR, p, r, s, t)
-                ; //RGE 3
-        for (v = 0; v < NG; v ++) {
-            w = v; //Necessary since RGE 3 uses w as summed index
-            f[c] +=
-                    + (gqR[p][v] * WC7R(CqeR, v, r, s, t) - gqI[p][v] * WC7I(CqeI, v, r, s, t))
-                    + (geR[s][v] * WC7R(CqeR, p, r, v, t) - geI[s][v] * WC7I(CqeI, p, r, v, t))
-                    +(WC7R(CqeR, p, v, s, t) * gqR[v][r] - WC7I(CqeI, p, v, s, t) * gqI[v][r])
-                    +(WC7R(CqeR, p, r, s, v) * geR[v][t] - WC7I(CqeI, p, r, s, v) * geI[v][t])
-                    //RGE 2
-                    + EIGHT_THIRDS * g12 * NC * YeYq * delta[s][t]*(
-                    + WC6R(Cqq1R, p, r, w, w) + WC6R(Cqq1R, w, w, p, r)
-                    )
-                    + FOUR_THIRDS * g12 * YeYq * delta[s][t]*(
-                    + WC6R(Cqq1R, p, w, w, r) + WC6R(Cqq1R, w, r, p, w)
-                    )
-                    + 4. * g12 * YeYq * delta[s][t]*(
-                    + WC6R(Cqq3R, p, w, w, r) + WC6R(Cqq3R, w, r, p, w)
-                    )
-                    + EIGHT_THIRDS * g12 * YeYl * WC7R(Clq1R, w, w, p, r) * delta[s][t]
-                    + EIGHT_THIRDS * g12 * YlYq * WC7R(CleR, w, w, s, t) * delta[p][r]
-                    + FOUR_THIRDS * g12 * Ye2 * WC7R(CqeR, p, r, w, w) * delta[s][t]
-                    + EIGHT_THIRDS * g12 * NC * Yq2 * WC7R(CqeR, w, w, s, t) * delta[p][r]
-                    + FOUR_THIRDS * g12 * NC * YuYe * WC7R(Cqu1R, p, r, w, w) * delta[s][t]
-                    + FOUR_THIRDS * g12 * NC * YdYe * WC7R(Cqd1R, p, r, w, w) * delta[s][t]
-                    + FOUR_THIRDS * g12 * NC * YuYq * WC7R(CeuR, s, t, w, w) * delta[p][r]
-                    + FOUR_THIRDS * g12 * NC * YdYq * WC7R(CedR, s, t, w, w) * delta[p][r]
-                    + FOUR_THIRDS * g12 * YeYq * delta[p][r]*(
-                    + WC8R(CeeR, s, t, w, w) + WC8R(CeeR, w, w, s, t)
-                    + WC8R(CeeR, s, w, w, t) + WC8R(CeeR, w, t, s, w)
-                    )
-                    ; //RGE 3
-            for (w = 0; w < NG; w ++) {
-                f[c] += - 0.5 * (
-                        + (yddagR[p][w] * yeR[s][v] - yddagI[p][w] * yeI[s][v]) * WC5(CledqR, v, t, w, r)
-                        -(yddagI[p][w] * yeR[s][v] + yddagR[p][w] * yeI[s][v]) * WC5(CledqI, v, t, w, r)
-                        +(yedagR[v][t] * ydR[w][r] - yedagI[v][t] * ydI[w][r]) * WC5(CledqR, v, s, w, p)
-                        +(yedagI[v][t] * ydR[w][r] + yedagR[v][t] * ydI[w][r]) * WC5(CledqI, v, s, w, p)
-                        )
-                        - 2. * (
-                        + (yeR[s][v] * yedagR[w][t] - yeI[s][v] * yedagI[w][t]) * WC7R(Clq1R, v, w, p, r)
-                        -(yeI[s][v] * yedagR[w][t] + yeR[s][v] * yedagI[w][t]) * WC7I(Clq1I, v, w, p, r)
-                        )
-                        - 0.5 * (
-                        + (yuR[w][r] * yeR[s][v] - yuI[w][r] * yeI[s][v]) * WC5(Clequ1R, v, t, p, w)
-                        -(yuI[w][r] * yeR[s][v] + yuR[w][r] * yeI[s][v]) * WC5(Clequ1I, v, t, p, w)
-                        +(yedagR[v][t] * yudagR[p][w] - yedagI[v][t] * yudagI[p][w]) * WC5(Clequ1R, v, s, r, w)
-                        +(yedagI[v][t] * yudagR[p][w] + yedagR[v][t] * yudagI[p][w]) * WC5(Clequ1I, v, s, r, w)
-                        )
-                        -(
-                        + (ydR[w][r] * yddagR[p][v] - ydI[w][r] * yddagI[p][v]) * WC7R(CedR, s, t, v, w)
-                        -(ydI[w][r] * yddagR[p][v] + ydR[w][r] * yddagI[p][v]) * WC7I(CedI, s, t, v, w)
-                        )
-                        - 6. * (
-                        + (yuR[w][r] * yeR[s][v] - yuI[w][r] * yeI[s][v]) * WC5(Clequ3R, v, t, p, w)
-                        -(yuI[w][r] * yeR[s][v] + yuR[w][r] * yeI[s][v]) * WC5(Clequ3I, v, t, p, w)
-                        +(yedagR[v][t] * yudagR[p][w] - yedagI[v][t] * yudagI[p][w]) * WC5(Clequ3R, v, s, r, w)
-                        +(yedagI[v][t] * yudagR[p][w] + yedagR[v][t] * yudagI[p][w]) * WC5(Clequ3I, v, s, r, w)
-                        )
-                        -(
-                        + (yuR[w][r] * yudagR[p][v] - yuI[w][r] * yudagI[p][v]) * WC7R(CeuR, s, t, v, w)
-                        -(yuI[w][r] * yudagR[p][v] + yuR[w][r] * yudagI[p][v]) * WC7I(CeuI, s, t, v, w)
-                        )
-                        ; //RGE 2
-            }
-        }
-
-
-        f[c] *= loop_factor;
-        c ++;
-    }
-
-    //CqeI
-    for (d = 0; d < DWC7I; d ++) {
-        p = WC7I_indices[d][0];
-        r = WC7I_indices[d][1];
-        s = WC7I_indices[d][2];
-        t = WC7I_indices[d][3];
-        f[c] = (
-                + (yudyuI[p][r] - yddydI[p][r]) * WC2R(CHeR, s, t)
-                +(yudyuR[p][r] - yddydR[p][r]) * WC2I(CHeI, s, t)
-                )
-                + 2. * (geI[s][t] * WC2R(CHq1R, p, r) + geR[s][t] * WC2I(CHq1I, p, r))
-                //RGE 2
-                + FOUR_THIRDS * g12 * YhYq * WC2I(CHeI, s, t) * delta[p][r]
-                + FOUR_THIRDS * g12 * YhYe * WC2I(CHq1I, p, r) * delta[s][t]
-                - 12. * YeYq * g12 * WC7I(CqeI, p, r, s, t)
-                ; //RGE 3
-        for (v = 0; v < NG; v ++) {
-            w = v; //Necessary since RGE 3 uses w as summed index
-            f[c] +=
-                    + (gqI[p][v] * WC7R(CqeR, v, r, s, t) + gqR[p][v] * WC7I(CqeI, v, r, s, t))
-                    + (geI[s][v] * WC7R(CqeR, p, r, v, t) + geR[s][v] * WC7I(CqeI, p, r, v, t))
-                    +(WC7R(CqeR, p, v, s, t) * gqI[v][r] + WC7I(CqeI, p, v, s, t) * gqR[v][r])
-                    +(WC7R(CqeR, p, r, s, v) * geI[v][t] + WC7I(CqeI, p, r, s, v) * geR[v][t])
-                    //RGE 2
-                    + EIGHT_THIRDS * g12 * NC * YeYq * delta[s][t]*(
-                    + WC6I(Cqq1I, p, r, w, w) + WC6I(Cqq1I, w, w, p, r)
-                    )
-                    + FOUR_THIRDS * g12 * YeYq * delta[s][t]*(
-                    + WC6I(Cqq1I, p, w, w, r) + WC6I(Cqq1I, w, r, p, w)
-                    )
-                    + 4. * g12 * YeYq * delta[s][t]*(
-                    + WC6I(Cqq3I, p, w, w, r) + WC6I(Cqq3I, w, r, p, w)
-                    )
-                    + EIGHT_THIRDS * g12 * YeYl * WC7I(Clq1I, w, w, p, r) * delta[s][t]
-                    + EIGHT_THIRDS * g12 * YlYq * WC7I(CleI, w, w, s, t) * delta[p][r]
-                    + FOUR_THIRDS * g12 * Ye2 * WC7I(CqeI, p, r, w, w) * delta[s][t]
-                    + EIGHT_THIRDS * g12 * NC * Yq2 * WC7I(CqeI, w, w, s, t) * delta[p][r]
-                    + FOUR_THIRDS * g12 * NC * YuYe * WC7I(Cqu1I, p, r, w, w) * delta[s][t]
-                    + FOUR_THIRDS * g12 * NC * YdYe * WC7I(Cqd1I, p, r, w, w) * delta[s][t]
-                    + FOUR_THIRDS * g12 * NC * YuYq * WC7I(CeuI, s, t, w, w) * delta[p][r]
-                    + FOUR_THIRDS * g12 * NC * YdYq * WC7I(CedI, s, t, w, w) * delta[p][r]
-                    + FOUR_THIRDS * g12 * YeYq * delta[p][r]*(
-                    + WC8I(CeeI, s, t, w, w) + WC8I(CeeI, w, w, s, t)
-                    + WC8I(CeeI, s, w, w, t) + WC8I(CeeI, w, t, s, w)
-                    )
-                    ; //RGE 3
-            for (w = 0; w < NG; w ++) {
-                f[c] += - 0.5 * (
-                        + (yddagR[p][w] * yeR[s][v] - yddagI[p][w] * yeI[s][v]) * WC5(CledqI, v, t, w, r)
-                        +(yddagI[p][w] * yeR[s][v] + yddagR[p][w] * yeI[s][v]) * WC5(CledqR, v, t, w, r)
-                        -(yedagR[v][t] * ydR[w][r] - yedagI[v][t] * ydI[w][r]) * WC5(CledqI, v, s, w, p)
-                        +(yedagI[v][t] * ydR[w][r] + yedagR[v][t] * ydI[w][r]) * WC5(CledqR, v, s, w, p)
-                        )
-                        - 2. * (
-                        + (yeR[s][v] * yedagR[w][t] - yeI[s][v] * yedagI[w][t]) * WC7I(Clq1I, v, w, p, r)
-                        +(yeI[s][v] * yedagR[w][t] + yeR[s][v] * yedagI[w][t]) * WC7R(Clq1R, v, w, p, r)
-                        )
-                        - 0.5 * (
-                        + (yuR[w][r] * yeR[s][v] - yuI[w][r] * yeI[s][v]) * WC5(Clequ1I, v, t, p, w)
-                        +(yuI[w][r] * yeR[s][v] + yuR[w][r] * yeI[s][v]) * WC5(Clequ1R, v, t, p, w)
-                        -(yedagR[v][t] * yudagR[p][w] - yedagI[v][t] * yudagI[p][w]) * WC5(Clequ1I, v, s, r, w)
-                        +(yedagI[v][t] * yudagR[p][w] + yedagR[v][t] * yudagI[p][w]) * WC5(Clequ1R, v, s, r, w)
-                        )
-                        -(
-                        + (ydR[w][r] * yddagR[p][v] - ydI[w][r] * yddagI[p][v]) * WC7I(CedI, s, t, v, w)
-                        +(ydI[w][r] * yddagR[p][v] + ydR[w][r] * yddagI[p][v]) * WC7R(CedR, s, t, v, w)
-                        )
-                        - 6. * (
-                        + (yuR[w][r] * yeR[s][v] - yuI[w][r] * yeI[s][v]) * WC5(Clequ3I, v, t, p, w)
-                        +(yuI[w][r] * yeR[s][v] + yuR[w][r] * yeI[s][v]) * WC5(Clequ3R, v, t, p, w)
-                        -(yedagR[v][t] * yudagR[p][w] - yedagI[v][t] * yudagI[p][w]) * WC5(Clequ3I, v, s, r, w)
-                        +(yedagI[v][t] * yudagR[p][w] + yedagR[v][t] * yudagI[p][w]) * WC5(Clequ3R, v, s, r, w)
-                        )
-                        -(
-                        + (yuR[w][r] * yudagR[p][v] - yuI[w][r] * yudagI[p][v]) * WC7I(CeuI, s, t, v, w)
-                        +(yuI[w][r] * yudagR[p][v] + yuR[w][r] * yudagI[p][v]) * WC7R(CeuR, s, t, v, w)
-                        )
-                        ; //RGE 2
-            }
-        }
-        f[c] *= loop_factor;
-        c ++;
-    }
-
-    //Cqu1R
-    for (d = 0; d < DWC7R; d ++) {
-        p = WC7R_indices[d][0];
-        r = WC7R_indices[d][1];
-        s = WC7R_indices[d][2];
-        t = WC7R_indices[d][3];
-        f[c] =
-                + (1. / NC)*(yuR[s][r] * xiuR[p][t] - yuI[s][r] * xiuI[p][t])
-                +(1. / NC)*(yudagR[p][t] * xiuR[r][s] + yudagI[p][t] * xiuI[r][s])
-                +(
-                + (yudyuR[p][r] - yddydR[p][r]) * WC2R(CHuR, s, t)
-                -(yudyuI[p][r] - yddydI[p][r]) * WC2I(CHuI, s, t)
-                )
-                - 2. * (guR[s][t] * WC2R(CHq1R, p, r) - guI[s][t] * WC2I(CHq1I, p, r))
-                //RGE 2
-                + FOUR_THIRDS * g12 * YhYq * WC2R(CHuR, s, t) * delta[p][r]
-                + FOUR_THIRDS * g12 * YhYu * WC2R(CHq1R, p, r) * delta[s][t]
-                - 12. * YuYq * g12 * WC7R(Cqu1R, p, r, s, t)
-                - 3. * ((NC2 - 1.) / NC2) * g32 * WC7R(Cqu8R, p, r, s, t)
-                ; //RGE 3
-        for (v = 0; v < NG; v ++) {
-            w = v; //Necessary since RGE 3 uses w as summed index
-            f[c] +=
-                    + (gqR[p][v] * WC7R(Cqu1R, v, r, s, t) - gqI[p][v] * WC7I(Cqu1I, v, r, s, t))
-                    +(guR[s][v] * WC7R(Cqu1R, p, r, v, t) - guI[s][v] * WC7I(Cqu1I, p, r, v, t))
-                    +(WC7R(Cqu1R, p, v, s, t) * gqR[v][r] - WC7I(Cqu1I, p, v, s, t) * gqI[v][r])
-                    +(WC7R(Cqu1R, p, r, s, v) * guR[v][t] - WC7I(Cqu1I, p, r, s, v) * guI[v][t])
-                    //RGE 2
-                    + EIGHT_THIRDS * g12 * NC * YuYq * delta[s][t]*
-                    (+ WC6R(Cqq1R, p, r, w, w) + WC6R(Cqq1R, w, w, p, r)
-                    )
-                    + FOUR_THIRDS * g12 * YuYq * delta[s][t]*
-                    (+ WC6R(Cqq1R, p, w, w, r) + WC6R(Cqq1R, w, r, p, w)
-                    )
-                    + 4. * g12 * YuYq * delta[s][t]* (
-                    + WC6R(Cqq3R, p, w, w, r) + WC6R(Cqq3R, w, r, p, w)
-                    )
-                    + EIGHT_THIRDS * g12 * YuYl * WC7R(Clq1R, w, w, p, r) * delta[s][t]
-                    + FOUR_THIRDS * g12 * YuYe * WC7R(CqeR, p, r, w, w) * delta[s][t]
-                    + FOUR_THIRDS * g12 * NC * YuYd * WC7R(Cqd1R, p, r, w, w) * delta[s][t]
-                    + FOUR_THIRDS * g12 * NC * Yu2 * WC7R(Cqu1R, p, r, w, w) * delta[s][t]
-
-                    + EIGHT_THIRDS * g12 * NC * Yq2 * WC7R(Cqu1R, w, w, s, t) * delta[p][r]
-                    + EIGHT_THIRDS * g12 * YlYq * WC7R(CluR, w, w, s, t) * delta[p][r]
-                    + FOUR_THIRDS * g12 * YeYq * WC7R(CeuR, w, w, s, t) * delta[p][r]
-                    + FOUR_THIRDS * g12 * NC * YdYq * WC7R(Cud1R, s, t, w, w) * delta[p][r]
-
-                    + FOUR_THIRDS * g12 * NC * YuYq * delta[p][r]*(
-                    + WC6R(CuuR, s, t, w, w) + WC6R(CuuR, w, w, s, t)
-                    )
-                    + FOUR_THIRDS * g12 * YuYq * delta[p][r]*(
-                    + WC6R(CuuR, s, w, w, t) + WC6R(CuuR, w, t, s, w)
-                    )
-                    ; //RGE 3
-            for (w = 0; w < NG; w ++) {
-                f[c] += + (1. / NC)*(
-                        + (yudagR[p][w] * yuR[s][v] - yudagI[p][w] * yuI[s][v]) * WC7R(Cqu1R, v, r, w, t)
-                        -(yudagI[p][w] * yuR[s][v] + yudagR[p][w] * yuI[s][v]) * WC7I(Cqu1I, v, r, w, t)
-                        +(yudagR[v][t] * yuR[w][r] - yudagI[v][t] * yuI[w][r]) * WC7R(Cqu1R, p, v, s, w)
-                        -(yudagI[v][t] * yuR[w][r] + yudagR[v][t] * yuI[w][r]) * WC7I(Cqu1I, p, v, s, w)
-                        +(ydR[w][r] * yuR[s][v] - ydI[w][r] * yuI[s][v]) * WC5(Cquqd1R, p, t, v, w)
-                        -(ydI[w][r] * yuR[s][v] + ydR[w][r] * yuI[s][v]) * WC5(Cquqd1I, p, t, v, w)
-                        +(yddagR[p][w] * yudagR[v][t] - yddagI[p][w] * yudagI[v][t]) * WC5(Cquqd1R, r, s, v, w)
-                        +(yddagI[p][w] * yudagR[v][t] + yddagR[p][w] * yudagI[v][t]) * WC5(Cquqd1I, r, s, v, w)
-                        )
-                        -(0.5 / NC2)*(
-                        + (yudagR[p][w] * yuR[s][v] - yudagI[p][w] * yuI[s][v]) * WC7R(Cqu8R, v, r, w, t)
-                        -(yudagI[p][w] * yuR[s][v] + yudagR[p][w] * yuI[s][v]) * WC7I(Cqu8I, v, r, w, t)
-                        +(yudagR[v][t] * yuR[w][r] - yudagI[v][t] * yuI[w][r]) * WC7R(Cqu8R, p, v, s, w)
-                        -(yudagI[v][t] * yuR[w][r] + yudagR[v][t] * yuI[w][r]) * WC7I(Cqu8I, p, v, s, w)
-                        +(ydR[w][r] * yuR[s][v] - ydI[w][r] * yuI[s][v]) * WC5(Cquqd8R, p, t, v, w)
-                        -(ydI[w][r] * yuR[s][v] + ydR[w][r] * yuI[s][v]) * WC5(Cquqd8I, p, t, v, w)
-                        +(yddagR[p][w] * yudagR[v][t] - yddagI[p][w] * yudagI[v][t]) * WC5(Cquqd8R, r, s, v, w)
-                        +(yddagI[p][w] * yudagR[v][t] + yddagR[p][w] * yudagI[v][t]) * WC5(Cquqd8I, r, s, v, w)
-                        )
-                        -(2. / NC)*(
-                        + (yudagR[v][t] * yuR[s][w] - yudagI[v][t] * yuI[s][w]) * WC6R(Cqq1R, p, v, w, r)
-                        -(yudagI[v][t] * yuR[s][w] + yudagR[v][t] * yuI[s][w]) * WC6I(Cqq1I, p, v, w, r)
-                        +(yudagR[p][v] * yuR[w][r] - yudagI[p][v] * yuI[w][r]) * WC6R(CuuR, v, t, s, w)
-                        -(yudagI[p][v] * yuR[w][r] + yudagR[p][v] * yuI[w][r]) * WC6I(CuuI, v, t, s, w)
-                        )
-                        -(6. / NC)*(
-                        + (yudagR[v][t] * yuR[s][w] - yudagI[v][t] * yuI[s][w]) * WC6R(Cqq3R, p, v, w, r)
-                        -(yudagI[v][t] * yuR[s][w] + yudagR[v][t] * yuI[s][w]) * WC6I(Cqq3I, p, v, w, r)
-                        )
-                        + 0.5 * (
-                        + (yudagR[p][w] * yuR[s][v] - yudagI[p][w] * yuI[s][v]) * WC7R(Cqu8R, v, r, w, t)
-                        -(yudagI[p][w] * yuR[s][v] + yudagR[p][w] * yuI[s][v]) * WC7I(Cqu8I, v, r, w, t)
-                        +(yudagR[v][t] * yuR[w][r] - yudagI[v][t] * yuI[w][r]) * WC7R(Cqu8R, p, v, s, w)
-                        -(yudagI[v][t] * yuR[w][r] + yudagR[v][t] * yuI[w][r]) * WC7I(Cqu8I, p, v, s, w)
-                        )
-                        + 0.5 * (
-                        + (yuR[s][v] * ydR[w][r] - yuI[s][v] * ydI[w][r]) * WC5(Cquqd1R, v, t, p, w)
-                        -(yuI[s][v] * ydR[w][r] + yuR[s][v] * ydI[w][r]) * WC5(Cquqd1I, v, t, p, w)
-                        +(yddagR[p][w] * yudagR[v][t] - yddagI[p][w] * yudagI[v][t]) * WC5(Cquqd1R, v, s, r, w)
-                        +(yddagI[p][w] * yudagR[v][t] + yddagR[p][w] * yudagI[v][t]) * WC5(Cquqd1I, v, s, r, w)
-                        +(yuR[s][v] * ydR[w][r] - yuI[s][v] * ydI[w][r]) * WC5(Cquqd8R, p, t, v, w)
-                        -(yuI[s][v] * ydR[w][r] + yuR[s][v] * ydI[w][r]) * WC5(Cquqd8I, p, t, v, w)
-                        +(yddagR[p][w] * yudagR[v][t] - yddagI[p][w] * yudagI[v][t]) * WC5(Cquqd8R, r, s, v, w)
-                        +(yddagI[p][w] * yudagR[v][t] + yddagR[p][w] * yudagI[v][t]) * WC5(Cquqd8I, r, s, v, w)
-                        )
-
-                        - 4. * (
-                        + (yudagR[w][t] * yuR[s][v] - yudagI[w][t] * yuI[s][v]) * WC6R(Cqq1R, p, r, v, w)
-                        -(yudagI[w][t] * yuR[s][v] + yudagR[w][t] * yuI[s][v]) * WC6I(Cqq1I, p, r, v, w)
-                        )
-                        - 2. * (
-                        + (yudagR[p][v] * yuR[w][r] - yudagI[p][v] * yuI[w][r]) * WC6R(CuuR, v, w, s, t)
-                        -(yudagI[p][v] * yuR[w][r] + yudagR[p][v] * yuI[w][r]) * WC6I(CuuI, v, w, s, t)
-                        )
-                        -(
-                        + (yddagR[p][v] * ydR[w][r] - yddagI[p][v] * ydI[w][r]) * WC7R(Cud1R, s, t, v, w)
-                        -(yddagI[p][v] * ydR[w][r] + yddagR[p][v] * ydI[w][r]) * WC7I(Cud1I, s, t, v, w)
-                        )
-
-
-
-                        ; //RGE 2
-            }
-
-        }
-        f[c] *= loop_factor;
-        c ++;
-    }
-
-    //Cqu1I
-    for (d = 0; d < DWC7I; d ++) {
-        p = WC7I_indices[d][0];
-        r = WC7I_indices[d][1];
-        s = WC7I_indices[d][2];
-        t = WC7I_indices[d][3];
-        f[c] =
-                + (1. / NC)*(yuI[s][r] * xiuR[p][t] + yuR[s][r] * xiuI[p][t])
-                +(1. / NC)*(yudagI[p][t] * xiuR[r][s] - yudagR[p][t] * xiuI[r][s])
-                +(
-                + (yudyuI[p][r] - yddydI[p][r]) * WC2R(CHuR, s, t)
-                +(yudyuR[p][r] - yddydR[p][r]) * WC2I(CHuI, s, t)
-                )
-                - 2. * (guI[s][t] * WC2R(CHq1R, p, r) + guR[s][t] * WC2I(CHq1I, p, r))
-                //RGE 2
-                + FOUR_THIRDS * g12 * YhYq * WC2I(CHuI, s, t) * delta[p][r]
-                + FOUR_THIRDS * g12 * YhYu * WC2I(CHq1I, p, r) * delta[s][t]
-                - 12. * YuYq * g12 * WC7I(Cqu1I, p, r, s, t)
-                - 3. * ((NC2 - 1.) / NC2) * g32 * WC7I(Cqu8I, p, r, s, t)
-                ; //RGE 3
-        for (v = 0; v < NG; v ++) {
-            w = v; //Necessary since RGE 3 uses w as summed index
-            f[c] +=
-                    + (gqI[p][v] * WC7R(Cqu1R, v, r, s, t) + gqR[p][v] * WC7I(Cqu1I, v, r, s, t))
-                    +(guI[s][v] * WC7R(Cqu1R, p, r, v, t) + guR[s][v] * WC7I(Cqu1I, p, r, v, t))
-                    +(WC7R(Cqu1R, p, v, s, t) * gqI[v][r] + WC7I(Cqu1I, p, v, s, t) * gqR[v][r])
-                    +(WC7R(Cqu1R, p, r, s, v) * guI[v][t] + WC7I(Cqu1I, p, r, s, v) * guR[v][t])
-                    //RGE 2
-                    + EIGHT_THIRDS * g12 * NC * YuYq * delta[s][t]*
-                    (+ WC6I(Cqq1I, p, r, w, w) + WC6I(Cqq1I, w, w, p, r)
-                    )
-                    + FOUR_THIRDS * g12 * YuYq * delta[s][t]*
-                    (+ WC6I(Cqq1I, p, w, w, r) + WC6I(Cqq1I, w, r, p, w)
-                    )
-                    + 4. * g12 * YuYq * delta[s][t]* (
-                    + WC6I(Cqq3I, p, w, w, r) + WC6I(Cqq3I, w, r, p, w)
-                    )
-                    + EIGHT_THIRDS * g12 * YuYl * WC7I(Clq1I, w, w, p, r) * delta[s][t]
-                    + FOUR_THIRDS * g12 * YuYe * WC7I(CqeI, p, r, w, w) * delta[s][t]
-                    + FOUR_THIRDS * g12 * NC * YuYd * WC7I(Cqd1I, p, r, w, w) * delta[s][t]
-                    + FOUR_THIRDS * g12 * NC * Yu2 * WC7I(Cqu1I, p, r, w, w) * delta[s][t]
-
-                    + EIGHT_THIRDS * g12 * NC * Yq2 * WC7I(Cqu1I, w, w, s, t) * delta[p][r]
-                    + EIGHT_THIRDS * g12 * YlYq * WC7I(CluI, w, w, s, t) * delta[p][r]
-                    + FOUR_THIRDS * g12 * YeYq * WC7I(CeuI, w, w, s, t) * delta[p][r]
-                    + FOUR_THIRDS * g12 * NC * YdYq * WC7I(Cud1I, s, t, w, w) * delta[p][r]
-
-                    + FOUR_THIRDS * g12 * NC * YuYq * delta[p][r]*(
-                    + WC6I(CuuI, s, t, w, w) + WC6I(CuuI, w, w, s, t)
-                    )
-                    + FOUR_THIRDS * g12 * YuYq * delta[p][r]*(
-                    + WC6I(CuuI, s, w, w, t) + WC6I(CuuI, w, t, s, w)
-                    )
-                    ; //RGE 3
-            for (w = 0; w < NG; w ++) {
-                f[c] += + (1. / NC)*(
-                        + (yudagR[p][w] * yuR[s][v] - yudagI[p][w] * yuI[s][v]) * WC7I(Cqu1I, v, r, w, t)
-                        +(yudagI[p][w] * yuR[s][v] + yudagR[p][w] * yuI[s][v]) * WC7R(Cqu1R, v, r, w, t)
-                        +(yudagR[v][t] * yuR[w][r] - yudagI[v][t] * yuI[w][r]) * WC7I(Cqu1I, p, v, s, w)
-                        +(yudagI[v][t] * yuR[w][r] + yudagR[v][t] * yuI[w][r]) * WC7R(Cqu1R, p, v, s, w)
-                        +(ydR[w][r] * yuR[s][v] - ydI[w][r] * yuI[s][v]) * WC5(Cquqd1I, p, t, v, w)
-                        +(ydI[w][r] * yuR[s][v] + ydR[w][r] * yuI[s][v]) * WC5(Cquqd1R, p, t, v, w)
-                        -(yddagR[p][w] * yudagR[v][t] - yddagI[p][w] * yudagI[v][t]) * WC5(Cquqd1I, r, s, v, w)
-                        +(yddagI[p][w] * yudagR[v][t] + yddagR[p][w] * yudagI[v][t]) * WC5(Cquqd1R, r, s, v, w)
-                        )
-                        -(0.5 / NC2)*(
-                        + (yudagR[p][w] * yuR[s][v] - yudagI[p][w] * yuI[s][v]) * WC7I(Cqu8I, v, r, w, t)
-                        +(yudagI[p][w] * yuR[s][v] + yudagR[p][w] * yuI[s][v]) * WC7R(Cqu8R, v, r, w, t)
-                        +(yudagR[v][t] * yuR[w][r] - yudagI[v][t] * yuI[w][r]) * WC7I(Cqu8I, p, v, s, w)
-                        +(yudagI[v][t] * yuR[w][r] + yudagR[v][t] * yuI[w][r]) * WC7R(Cqu8R, p, v, s, w)
-                        +(ydR[w][r] * yuR[s][v] - ydI[w][r] * yuI[s][v]) * WC5(Cquqd8I, p, t, v, w)
-                        +(ydI[w][r] * yuR[s][v] + ydR[w][r] * yuI[s][v]) * WC5(Cquqd8R, p, t, v, w)
-                        -(yddagR[p][w] * yudagR[v][t] - yddagI[p][w] * yudagI[v][t]) * WC5(Cquqd8I, r, s, v, w)
-                        +(yddagI[p][w] * yudagR[v][t] + yddagR[p][w] * yudagI[v][t]) * WC5(Cquqd8R, r, s, v, w)
-                        )
-                        -(2. / NC)*(
-                        + (yudagR[v][t] * yuR[s][w] - yudagI[v][t] * yuI[s][w]) * WC6I(Cqq1I, p, v, w, r)
-                        +(yudagI[v][t] * yuR[s][w] + yudagR[v][t] * yuI[s][w]) * WC6R(Cqq1R, p, v, w, r)
-                        +(yudagR[p][v] * yuR[w][r] - yudagI[p][v] * yuI[w][r]) * WC6I(CuuI, v, t, s, w)
-                        +(yudagI[p][v] * yuR[w][r] + yudagR[p][v] * yuI[w][r]) * WC6R(CuuR, v, t, s, w)
-                        )
-                        -(6. / NC)*(
-                        + (yudagR[v][t] * yuR[s][w] - yudagI[v][t] * yuI[s][w]) * WC6I(Cqq3I, p, v, w, r)
-                        +(yudagI[v][t] * yuR[s][w] + yudagR[v][t] * yuI[s][w]) * WC6R(Cqq3R, p, v, w, r)
-                        )
-                        + 0.5 * (
-                        + (yudagR[p][w] * yuR[s][v] - yudagI[p][w] * yuI[s][v]) * WC7I(Cqu8I, v, r, w, t)
-                        +(yudagI[p][w] * yuR[s][v] + yudagR[p][w] * yuI[s][v]) * WC7R(Cqu8R, v, r, w, t)
-                        +(yudagR[v][t] * yuR[w][r] - yudagI[v][t] * yuI[w][r]) * WC7I(Cqu8I, p, v, s, w)
-                        +(yudagI[v][t] * yuR[w][r] + yudagR[v][t] * yuI[w][r]) * WC7R(Cqu8R, p, v, s, w)
-                        )
-                        + 0.5 * (
-                        + (yuR[s][v] * ydR[w][r] - yuI[s][v] * ydI[w][r]) * WC5(Cquqd1I, v, t, p, w)
-                        +(yuI[s][v] * ydR[w][r] + yuR[s][v] * ydI[w][r]) * WC5(Cquqd1R, v, t, p, w)
-                        -(yddagR[p][w] * yudagR[v][t] - yddagI[p][w] * yudagI[v][t]) * WC5(Cquqd1I, v, s, r, w)
-                        +(yddagI[p][w] * yudagR[v][t] + yddagR[p][w] * yudagI[v][t]) * WC5(Cquqd1R, v, s, r, w)
-                        +(yuR[s][v] * ydR[w][r] - yuI[s][v] * ydI[w][r]) * WC5(Cquqd8I, p, t, v, w)
-                        +(yuI[s][v] * ydR[w][r] + yuR[s][v] * ydI[w][r]) * WC5(Cquqd8R, p, t, v, w)
-                        -(yddagR[p][w] * yudagR[v][t] - yddagI[p][w] * yudagI[v][t]) * WC5(Cquqd8I, r, s, v, w)
-                        +(yddagI[p][w] * yudagR[v][t] + yddagR[p][w] * yudagI[v][t]) * WC5(Cquqd8R, r, s, v, w)
-                        )
-
-                        - 4. * (
-                        + (yudagR[w][t] * yuR[s][v] - yudagI[w][t] * yuI[s][v]) * WC6I(Cqq1I, p, r, v, w)
-                        +(yudagI[w][t] * yuR[s][v] + yudagR[w][t] * yuI[s][v]) * WC6R(Cqq1R, p, r, v, w)
-                        )
-                        - 2. * (
-                        + (yudagR[p][v] * yuR[w][r] - yudagI[p][v] * yuI[w][r]) * WC6I(CuuI, v, w, s, t)
-                        +(yudagI[p][v] * yuR[w][r] + yudagR[p][v] * yuI[w][r]) * WC6R(CuuR, v, w, s, t)
-                        )
-                        -(
-                        + (yddagR[p][v] * ydR[w][r] - yddagI[p][v] * ydI[w][r]) * WC7I(Cud1I, s, t, v, w)
-                        +(yddagI[p][v] * ydR[w][r] + yddagR[p][v] * ydI[w][r]) * WC7R(Cud1R, s, t, v, w)
-                        )
-                        ; //RGE 2
-            }
-        }
-        f[c] *= loop_factor;
-        c ++;
-    }
-
-    //Cqu8R
-    for (d = 0; d < DWC7R; d ++) {
-        p = WC7R_indices[d][0];
-        r = WC7R_indices[d][1];
-        s = WC7R_indices[d][2];
-        t = WC7R_indices[d][3];
-        f[c] =
-                + 2. * (yuR[s][r] * xiuR[p][t] - yuI[s][r] * xiuI[p][t])
-                + 2. * (yudagR[p][t] * xiuR[r][s] + yudagI[p][t] * xiuI[r][s])
-                //RGE 2
-                -(12. * YuYq * g12 + 6. * (NC - (2. / NC)) * g32) * WC7R(Cqu8R, p, r, s, t)
-                - 12. * g32 * WC7R(Cqu1R, p, r, s, t)
-                ; //RGE 3
-        for (v = 0; v < NG; v ++) {
-            w = v; //Necessary since RGE 3 uses w as summed index
-            f[c] +=
-                    + (gqR[p][v] * WC7R(Cqu8R, v, r, s, t) - gqI[p][v] * WC7I(Cqu8I, v, r, s, t))
-                    +(guR[s][v] * WC7R(Cqu8R, p, r, v, t) - guI[s][v] * WC7I(Cqu8I, p, r, v, t))
-                    +(WC7R(Cqu8R, p, v, s, t) * gqR[v][r] - WC7I(Cqu8I, p, v, s, t) * gqI[v][r])
-                    +(WC7R(Cqu8R, p, r, s, v) * guR[v][t] - WC7I(Cqu8I, p, r, s, v) * guI[v][t])
-                    //RGE 2
-                    + FOUR_THIRDS * g32 * delta[s][t]*(
-                    + WC6R(Cqq1R, p, w, w, r) + WC6R(Cqq1R, w, r, p, w)
-                    )
-                    + 4. * g32 * delta[s][t]*(
-                    + WC6R(Cqq3R, p, w, w, r) + WC6R(Cqq3R, w, r, p, w)
-                    )
-                    + TWO_THIRDS * g32 * WC7R(Cqu8R, p, r, w, w) * delta[s][t]
-                    + TWO_THIRDS * g32 * WC7R(Cqd8R, p, r, w, w) * delta[s][t]
-                    + FOUR_THIRDS * g32 * WC7R(Cqu8R, w, w, s, t) * delta[p][r]
-                    + TWO_THIRDS * g32 * WC7R(Cud8R, s, t, w, w) * delta[p][r]
-                    + FOUR_THIRDS * g32 * delta[p][r]*(
-                    + WC6R(CuuR, s, w, w, t) + WC6R(CuuR, w, t, s, w)
-                    )
-                    ; // RGE 3
-            for (w = 0; w < NG; w ++) {
-                f[c] +=
-                        - (1. / NC)*(
-                        + (yudagR[p][w] * yuR[s][v] - yudagI[p][w] * yuI[s][v]) * WC7R(Cqu8R, v, r, w, t)
-                        -(yudagI[p][w] * yuR[s][v] + yudagR[p][w] * yuI[s][v]) * WC7I(Cqu8I, v, r, w, t)
-                        +(yudagR[v][t] * yuR[w][r] - yudagI[v][t] * yuI[w][r]) * WC7R(Cqu8R, p, v, s, w)
-                        -(yudagI[v][t] * yuR[w][r] + yudagR[v][t] * yuI[w][r]) * WC7I(Cqu8I, p, v, s, w)
-                        +(ydR[w][r] * yuR[s][v] - ydI[w][r] * yuI[s][v]) * WC5(Cquqd8R, p, t, v, w)
-                        -(ydI[w][r] * yuR[s][v] + ydR[w][r] * yuI[s][v]) * WC5(Cquqd8I, p, t, v, w)
-                        +(yddagR[p][w] * yudagR[v][t] - yddagI[p][w] * yudagI[v][t]) * WC5(Cquqd8R, r, s, v, w)
-                        +(yddagI[p][w] * yudagR[v][t] + yddagR[p][w] * yudagI[v][t]) * WC5(Cquqd8I, r, s, v, w)
-                        )
-
-                        + 2. * (
-                        (
-                        + (ydR[w][r] * yuR[s][v] - ydI[w][r] * yuI[s][v]) * WC5(Cquqd1R, p, t, v, w)
-                        -(ydI[w][r] * yuR[s][v] + ydR[w][r] * yuI[s][v]) * WC5(Cquqd1I, p, t, v, w)
-                        +(yddagR[p][w] * yudagR[v][t] - yddagI[p][w] * yudagI[v][t]) * WC5(Cquqd1R, r, s, v, w)
-                        +(yddagI[p][w] * yudagR[v][t] + yddagR[p][w] * yudagI[v][t]) * WC5(Cquqd1I, r, s, v, w)
-                        )
-                        + 0.25 * (
-                        + (ydR[w][r] * yuR[s][v] - ydI[w][r] * yuI[s][v]) * WC5(Cquqd8R, v, t, p, w)
-                        -(ydI[w][r] * yuR[s][v] + ydR[w][r] * yuI[s][v]) * WC5(Cquqd8I, v, t, p, w)
-                        +(yddagR[p][w] * yudagR[v][t] - yddagI[p][w] * yudagI[v][t]) * WC5(Cquqd8R, v, s, r, w)
-                        +(yddagI[p][w] * yudagR[v][t] + yddagR[p][w] * yudagI[v][t]) * WC5(Cquqd8I, v, s, r, w)
-                        )
-                        )
-
-                        - 2. * (
-                        + 2. * (
-                        + (yudagR[v][t] * yuR[s][w] - yudagI[v][t] * yuI[s][w]) * WC6R(Cqq1R, p, v, w, r)
-                        -(yudagI[v][t] * yuR[s][w] + yudagR[v][t] * yuI[s][w]) * WC6I(Cqq1I, p, v, w, r)
-                        )
-                        -(
-                        + (yudagR[p][w] * yuR[s][v] - yudagI[p][w] * yuI[s][v]) * WC7R(Cqu1R, v, r, w, t)
-                        -(yudagI[p][w] * yuR[s][v] + yudagR[p][w] * yuI[s][v]) * WC7I(Cqu1I, v, r, w, t)
-                        )
-                        -(
-                        + (yudagR[v][t] * yuR[w][r] - yudagI[v][t] * yuI[w][r]) * WC7R(Cqu1R, p, v, s, w)
-                        -(yudagI[v][t] * yuR[w][r] + yudagR[v][t] * yuI[w][r]) * WC7I(Cqu1I, p, v, s, w)
-                        )
-                        )
-
-                        - 4. * (
-                        + (yudagR[p][v] * yuR[w][r] - yudagI[p][v] * yuI[w][r]) * WC6R(CuuR, v, t, s, w)
-                        -(yudagI[p][v] * yuR[w][r] + yudagR[p][v] * yuI[w][r]) * WC6I(CuuI, v, t, s, w)
-                        )
-                        - 12. * (
-                        + (yudagR[v][t] * yuR[s][w] - yudagI[v][t] * yuI[s][w]) * WC6R(Cqq3R, p, v, w, r)
-                        -(yudagI[v][t] * yuR[s][w] + yudagR[v][t] * yuI[s][w]) * WC6I(Cqq3I, p, v, w, r)
-                        )
-                        -(
-                        + (yddagR[p][v] * ydR[w][r] - yddagI[p][v] * ydI[w][r]) * WC7R(Cud8R, s, t, v, w)
-                        -(yddagI[p][v] * ydR[w][r] + yddagR[p][v] * ydI[w][r]) * WC7I(Cud8I, s, t, v, w)
-                        )
-
-                        ; //RGE 2
-            }
-        }
-        f[c] *= loop_factor;
-        c ++;
-    }
-
-    //Cqu8I
-    for (d = 0; d < DWC7I; d ++) {
-        p = WC7I_indices[d][0];
-        r = WC7I_indices[d][1];
-        s = WC7I_indices[d][2];
-        t = WC7I_indices[d][3];
-        f[c] =
-                + 2. * (yuI[s][r] * xiuR[p][t] + yuR[s][r] * xiuI[p][t])
-                + 2. * (yudagI[p][t] * xiuR[r][s] - yudagR[p][t] * xiuI[r][s])
-                //RGE 2
-                -(12. * YuYq * g12 + 6. * (NC - (2. / NC)) * g32) * WC7I(Cqu8I, p, r, s, t)
-                - 12. * g32 * WC7I(Cqu1I, p, r, s, t)
-                ; //RGE 3
-        for (v = 0; v < NG; v ++) {
-            w = v; //Necessary since RGE 3 uses w as summed index
-            f[c] +=
-                    + (gqI[p][v] * WC7R(Cqu8R, v, r, s, t) + gqR[p][v] * WC7I(Cqu8I, v, r, s, t))
-                    +(guI[s][v] * WC7R(Cqu8R, p, r, v, t) + guR[s][v] * WC7I(Cqu8I, p, r, v, t))
-                    +(WC7R(Cqu8R, p, v, s, t) * gqI[v][r] + WC7I(Cqu8I, p, v, s, t) * gqR[v][r])
-                    +(WC7R(Cqu8R, p, r, s, v) * guI[v][t] + WC7I(Cqu8I, p, r, s, v) * guR[v][t])
-                    //RGE 2
-                    + FOUR_THIRDS * g32 * delta[s][t]*(
-                    + WC6I(Cqq1I, p, w, w, r) + WC6I(Cqq1I, w, r, p, w)
-                    )
-                    + 4. * g32 * delta[s][t]*(
-                    + WC6I(Cqq3I, p, w, w, r) + WC6I(Cqq3I, w, r, p, w)
-                    )
-                    + TWO_THIRDS * g32 * WC7I(Cqu8I, p, r, w, w) * delta[s][t]
-                    + TWO_THIRDS * g32 * WC7I(Cqd8I, p, r, w, w) * delta[s][t]
-                    + FOUR_THIRDS * g32 * WC7I(Cqu8I, w, w, s, t) * delta[p][r]
-                    + TWO_THIRDS * g32 * WC7I(Cud8I, s, t, w, w) * delta[p][r]
-                    + FOUR_THIRDS * g32 * delta[p][r]*(
-                    + WC6I(CuuI, s, w, w, t) + WC6I(CuuI, w, t, s, w)
-                    )
-                    ; // RGE 3
-            for (w = 0; w < NG; w ++) {
-                f[c] += - (1. / NC)*(
-                        + (yudagR[p][w] * yuR[s][v] - yudagI[p][w] * yuI[s][v]) * WC7I(Cqu8I, v, r, w, t)
-                        +(yudagI[p][w] * yuR[s][v] + yudagR[p][w] * yuI[s][v]) * WC7R(Cqu8R, v, r, w, t)
-                        +(yudagR[v][t] * yuR[w][r] - yudagI[v][t] * yuI[w][r]) * WC7I(Cqu8I, p, v, s, w)
-                        +(yudagI[v][t] * yuR[w][r] + yudagR[v][t] * yuI[w][r]) * WC7R(Cqu8R, p, v, s, w)
-                        +(ydR[w][r] * yuR[s][v] - ydI[w][r] * yuI[s][v]) * WC5(Cquqd8I, p, t, v, w)
-                        +(ydI[w][r] * yuR[s][v] + ydR[w][r] * yuI[s][v]) * WC5(Cquqd8R, p, t, v, w)
-                        -(yddagR[p][w] * yudagR[v][t] - yddagI[p][w] * yudagI[v][t]) * WC5(Cquqd8I, r, s, v, w)
-                        +(yddagI[p][w] * yudagR[v][t] + yddagR[p][w] * yudagI[v][t]) * WC5(Cquqd8R, r, s, v, w)
-                        )
-
-                        + 2. * (
-                        (
-                        + (ydR[w][r] * yuR[s][v] - ydI[w][r] * yuI[s][v]) * WC5(Cquqd1I, p, t, v, w)
-                        +(ydI[w][r] * yuR[s][v] + ydR[w][r] * yuI[s][v]) * WC5(Cquqd1R, p, t, v, w)
-                        -(yddagR[p][w] * yudagR[v][t] - yddagI[p][w] * yudagI[v][t]) * WC5(Cquqd1I, r, s, v, w)
-                        +(yddagI[p][w] * yudagR[v][t] + yddagR[p][w] * yudagI[v][t]) * WC5(Cquqd1R, r, s, v, w)
-                        )
-                        + 0.25 * (
-                        + (ydR[w][r] * yuR[s][v] - ydI[w][r] * yuI[s][v]) * WC5(Cquqd8I, v, t, p, w)
-                        +(ydI[w][r] * yuR[s][v] + ydR[w][r] * yuI[s][v]) * WC5(Cquqd8R, v, t, p, w)
-                        -(yddagR[p][w] * yudagR[v][t] - yddagI[p][w] * yudagI[v][t]) * WC5(Cquqd8I, v, s, r, w)
-                        +(yddagI[p][w] * yudagR[v][t] + yddagR[p][w] * yudagI[v][t]) * WC5(Cquqd8R, v, s, r, w)
-                        )
-                        )
-
-                        - 2. * (
-                        + 2. * (
-                        + (yudagR[v][t] * yuR[s][w] - yudagI[v][t] * yuI[s][w]) * WC6I(Cqq1I, p, v, w, r)
-                        +(yudagI[v][t] * yuR[s][w] + yudagR[v][t] * yuI[s][w]) * WC6R(Cqq1R, p, v, w, r)
-                        )
-                        -(
-                        + (yudagR[p][w] * yuR[s][v] - yudagI[p][w] * yuI[s][v]) * WC7I(Cqu1I, v, r, w, t)
-                        +(yudagI[p][w] * yuR[s][v] + yudagR[p][w] * yuI[s][v]) * WC7R(Cqu1R, v, r, w, t)
-                        )
-                        -(
-                        + (yudagR[v][t] * yuR[w][r] - yudagI[v][t] * yuI[w][r]) * WC7I(Cqu1I, p, v, s, w)
-                        +(yudagI[v][t] * yuR[w][r] + yudagR[v][t] * yuI[w][r]) * WC7R(Cqu1R, p, v, s, w)
-                        )
-                        )
-
-                        - 4. * (
-                        + (yudagR[p][v] * yuR[w][r] - yudagI[p][v] * yuI[w][r]) * WC6I(CuuI, v, t, s, w)
-                        +(yudagI[p][v] * yuR[w][r] + yudagR[p][v] * yuI[w][r]) * WC6R(CuuR, v, t, s, w)
-                        )
-                        - 12. * (
-                        + (yudagR[v][t] * yuR[s][w] - yudagI[v][t] * yuI[s][w]) * WC6I(Cqq3I, p, v, w, r)
-                        +(yudagI[v][t] * yuR[s][w] + yudagR[v][t] * yuI[s][w]) * WC6R(Cqq3R, p, v, w, r)
-                        )
-                        -(
-                        + (yddagR[p][v] * ydR[w][r] - yddagI[p][v] * ydI[w][r]) * WC7I(Cud8I, s, t, v, w)
-                        +(yddagI[p][v] * ydR[w][r] + yddagR[p][v] * ydI[w][r]) * WC7R(Cud8R, s, t, v, w)
-                        )
-
-                        ; //RGE 2
-            }
-        }
-        f[c] *= loop_factor;
-        c ++;
-    }
-
-
-    //Cqd1R
-    for (d = 0; d < DWC7R; d ++) {
-        p = WC7R_indices[d][0];
-        r = WC7R_indices[d][1];
-        s = WC7R_indices[d][2];
-        t = WC7R_indices[d][3];
-        f[c] =
-                + (1. / NC)*(ydR[s][r] * xidR[p][t] - ydI[s][r] * xidI[p][t])
-                +(1. / NC)*(yddagR[p][t] * xidR[r][s] + yddagI[p][t] * xidI[r][s])
-                +(
-                + (yudyuR[p][r] - yddydR[p][r]) * WC2R(CHdR, s, t)
-                -(yudyuI[p][r] - yddydI[p][r]) * WC2I(CHdI, s, t)
-                )
-                + 2. * (gdR[s][t] * WC2R(CHq1R, p, r) - gdI[s][t] * WC2I(CHq1I, p, r))
-                //RGE 2
-                + FOUR_THIRDS * g12 * YhYq * WC2R(CHdR, s, t) * delta[p][r]
-                + FOUR_THIRDS * g12 * YhYd * WC2R(CHq1R, p, r) * delta[s][t]
-                - 12. * YdYq * g12 * WC7R(Cqd1R, p, r, s, t)
-                - 3. * ((NC2 - 1.) / NC2) * g32 * WC7R(Cqd8R, p, r, s, t)
-                ; //RGE 3
-
-
-        for (v = 0; v < NG; v ++) {
-            w = v; //Necessary since RGE 3 uses w as summed index
-            f[c] +=
-                    + (gqR[p][v] * WC7R(Cqd1R, v, r, s, t) - gqI[p][v] * WC7I(Cqd1I, v, r, s, t))
-                    +(gdR[s][v] * WC7R(Cqd1R, p, r, v, t) - gdI[s][v] * WC7I(Cqd1I, p, r, v, t))
-                    +(WC7R(Cqd1R, p, v, s, t) * gqR[v][r] - WC7I(Cqd1I, p, v, s, t) * gqI[v][r])
-                    +(WC7R(Cqd1R, p, r, s, v) * gdR[v][t] - WC7I(Cqd1I, p, r, s, v) * gdI[v][t])
-                    //RGE 2
-                    + EIGHT_THIRDS * g12 * NC * YdYq * delta[s][t]*(
-                    + WC6R(Cqq1R, p, r, w, w) + WC6R(Cqq1R, w, w, p, r)
-                    )
-                    + FOUR_THIRDS * g12 * YdYq * delta[s][t]*(
-                    + WC6R(Cqq1R, p, w, w, r) + WC6R(Cqq1R, w, r, p, w)
-                    )
-                    + 4. * g12 * YdYq * delta[s][t]*(
-                    + WC6R(Cqq3R, p, w, w, r) + WC6R(Cqq3R, w, r, p, w)
-                    )
-                    + EIGHT_THIRDS * g12 * YdYl * WC7R(Clq1R, w, w, p, r) * delta[s][t]
-                    + FOUR_THIRDS * g12 * YdYe * WC7R(CqeR, p, r, w, w) * delta[s][t]
-                    + FOUR_THIRDS * g12 * NC * YuYd * WC7R(Cqu1R, p, r, w, w) * delta[s][t]
-                    + FOUR_THIRDS * g12 * NC * Yd2 * WC7R(Cqd1R, p, r, w, w) * delta[s][t]
-                    + EIGHT_THIRDS * g12 * NC * Yq2 * WC7R(Cqd1R, w, w, s, t) * delta[p][r]
-                    + EIGHT_THIRDS * g12 * YlYq * WC7R(CldR, w, w, s, t) * delta[p][r]
-                    + FOUR_THIRDS * g12 * YeYq * WC7R(CedR, w, w, s, t) * delta[p][r]
-                    + FOUR_THIRDS * g12 * NC * YuYq * WC7R(Cud1R, w, w, s, t) * delta[p][r]
-
-                    + FOUR_THIRDS * g12 * NC * YdYq * delta[p][r]*(
-                    + WC6R(CddR, s, t, w, w) + WC6R(CddR, w, w, s, t)
-                    )
-                    + FOUR_THIRDS * g12 * YdYq * delta[p][r]*(
-                    + WC6R(CddR, s, w, w, t) + WC6R(CddR, w, t, s, w)
-                    )
-                    ; //RGE 3
-
-
-            for (w = 0; w < NG; w ++) {
-                f[c] += + (1. / NC)*(
-                        + (yddagR[p][w] * ydR[s][v] - yddagI[p][w] * ydI[s][v]) * WC7R(Cqd1R, v, r, w, t)
-                        -(yddagI[p][w] * ydR[s][v] + yddagR[p][w] * ydI[s][v]) * WC7I(Cqd1I, v, r, w, t)
-                        +(yddagR[v][t] * ydR[w][r] - yddagI[v][t] * ydI[w][r]) * WC7R(Cqd1R, p, v, s, w)
-                        -(yddagI[v][t] * ydR[w][r] + yddagR[v][t] * ydI[w][r]) * WC7I(Cqd1I, p, v, s, w)
-                        +(yuR[w][r] * ydR[s][v] - yuI[w][r] * ydI[s][v]) * WC5(Cquqd1R, v, w, p, t)
-                        -(yuI[w][r] * ydR[s][v] + yuR[w][r] * ydI[s][v]) * WC5(Cquqd1I, v, w, p, t)
-                        +(yudagR[p][w] * yddagR[v][t] - yudagI[p][w] * yddagI[v][t]) * WC5(Cquqd1R, v, w, r, s)
-                        +(yudagI[p][w] * yddagR[v][t] + yudagR[p][w] * yddagI[v][t]) * WC5(Cquqd1I, v, w, r, s)
-                        )
-
-                        -(0.5 / NC2)*(
-                        + (yddagR[p][w] * ydR[s][v] - yddagI[p][w] * ydI[s][v]) * WC7R(Cqd8R, v, r, w, t)
-                        -(yddagI[p][w] * ydR[s][v] + yddagR[p][w] * ydI[s][v]) * WC7I(Cqd8I, v, r, w, t)
-                        +(yddagR[v][t] * ydR[w][r] - yddagI[v][t] * ydI[w][r]) * WC7R(Cqd8R, p, v, s, w)
-                        -(yddagI[v][t] * ydR[w][r] + yddagR[v][t] * ydI[w][r]) * WC7I(Cqd8I, p, v, s, w)
-                        +(yuR[w][r] * ydR[s][v] - yuI[w][r] * ydI[s][v]) * WC5(Cquqd8R, v, w, p, t)
-                        -(yuI[w][r] * ydR[s][v] + yuR[w][r] * ydI[s][v]) * WC5(Cquqd8I, v, w, p, t)
-                        +(yudagR[p][w] * yddagR[v][t] - yudagI[p][w] * yddagI[v][t]) * WC5(Cquqd8R, v, w, r, s)
-                        +(yudagI[p][w] * yddagR[v][t] + yudagR[p][w] * yddagI[v][t]) * WC5(Cquqd8I, v, w, r, s)
-                        )
-
-                        -(2. / NC)*(
-                        + (yddagR[v][t] * ydR[s][w] - yddagI[v][t] * ydI[s][w]) * WC6R(Cqq1R, p, v, w, r)
-                        -(yddagI[v][t] * ydR[s][w] + yddagR[v][t] * ydI[s][w]) * WC6I(Cqq1I, p, v, w, r)
-                        +(yddagR[p][v] * ydR[w][r] - yddagI[p][v] * ydI[w][r]) * WC6R(CddR, v, t, s, w)
-                        -(yddagI[p][v] * ydR[w][r] + yddagR[p][v] * ydI[w][r]) * WC6I(CddI, v, t, s, w)
-                        )
-
-                        -(6. / NC)*(
-                        + (yddagR[v][t] * ydR[s][w] - yddagI[v][t] * ydI[s][w]) * WC6R(Cqq3R, p, v, w, r)
-                        -(yddagI[v][t] * ydR[s][w] + yddagR[v][t] * ydI[s][w]) * WC6I(Cqq3I, p, v, w, r)
-                        )
-
-                        + 0.5 * (
-                        + (yddagR[p][w] * ydR[s][v] - yddagI[p][w] * ydI[s][v]) * WC7R(Cqd8R, v, r, w, t)
-                        -(yddagI[p][w] * ydR[s][v] + yddagR[p][w] * ydI[s][v]) * WC7I(Cqd8I, v, r, w, t)
-                        +(yddagR[v][t] * ydR[w][r] - yddagI[v][t] * ydI[w][r]) * WC7R(Cqd8R, p, v, s, w)
-                        -(yddagI[v][t] * ydR[w][r] + yddagR[v][t] * ydI[w][r]) * WC7I(Cqd8I, p, v, s, w)
-                        )
-
-                        + 0.5 * (
-                        + (ydR[s][w] * yuR[v][r] - ydI[s][w] * yuI[v][r]) * WC5(Cquqd1R, p, v, w, t)
-                        -(ydI[s][w] * yuR[v][r] + ydR[s][w] * yuI[v][r]) * WC5(Cquqd1I, p, v, w, t)
-                        +(yudagR[p][v] * yddagR[w][t] - yudagI[p][v] * yddagI[w][t]) * WC5(Cquqd1R, r, v, w, s)
-                        +(yudagI[p][v] * yddagR[w][t] + yudagR[p][v] * yddagI[w][t]) * WC5(Cquqd1I, r, v, w, s)
-                        +(ydR[s][v] * yuR[w][r] - ydI[s][v] * yuI[w][r]) * WC5(Cquqd8R, v, w, p, t)
-                        -(ydI[s][v] * yuR[w][r] + ydR[s][v] * yuI[w][r]) * WC5(Cquqd8I, v, w, p, t)
-                        +(yudagR[p][w] * yddagR[v][t] - yudagI[p][w] * yddagI[v][t]) * WC5(Cquqd8R, v, w, r, s)
-                        +(yudagI[p][w] * yddagR[v][t] + yudagR[p][w] * yddagI[v][t]) * WC5(Cquqd8I, v, w, r, s)
-                        )
-
-                        - 4. * (
-                        + (yddagR[w][t] * ydR[s][v] - yddagI[w][t] * ydI[s][v]) * WC6R(Cqq1R, p, r, v, w)
-                        -(yddagI[w][t] * ydR[s][v] + yddagR[w][t] * ydI[s][v]) * WC6I(Cqq1I, p, r, v, w)
-                        )
-                        - 2. * (
-                        + (yddagR[p][v] * ydR[w][r] - yddagI[p][v] * ydI[w][r]) * WC6R(CddR, v, w, s, t)
-                        -(yddagI[p][v] * ydR[w][r] + yddagR[p][v] * ydI[w][r]) * WC6I(CddI, v, w, s, t)
-                        )
-
-                        -(
-                        + (yudagR[p][v] * yuR[w][r] - yudagI[p][v] * yuI[w][r]) * WC7R(Cud1R, v, w, s, t)
-                        -(yudagI[p][v] * yuR[w][r] + yudagR[p][v] * yuI[w][r]) * WC7I(Cud1I, v, w, s, t)
-                        )
-                        ; //RGE 2
-            }
-        }
-        f[c] *= loop_factor;
-        c ++;
-    }
-
-
-    //Cqd1I
-    for (d = 0; d < DWC7I; d ++) {
-        p = WC7I_indices[d][0];
-        r = WC7I_indices[d][1];
-        s = WC7I_indices[d][2];
-        t = WC7I_indices[d][3];
-        f[c] =
-                + (1. / NC)*(ydI[s][r] * xidR[p][t] + ydR[s][r] * xidI[p][t])
-                +(1. / NC)*(yddagI[p][t] * xidR[r][s] - yddagR[p][t] * xidI[r][s])
-                +(
-                + (yudyuI[p][r] - yddydI[p][r]) * WC2R(CHdR, s, t)
-                +(yudyuR[p][r] - yddydR[p][r]) * WC2I(CHdI, s, t)
-                )
-                + 2. * (gdI[s][t] * WC2R(CHq1R, p, r) + gdR[s][t] * WC2I(CHq1I, p, r))
-                //RGE 2
-                + FOUR_THIRDS * g12 * YhYq * WC2I(CHdI, s, t) * delta[p][r]
-                + FOUR_THIRDS * g12 * YhYd * WC2I(CHq1I, p, r) * delta[s][t]
-                - 12. * YdYq * g12 * WC7I(Cqd1I, p, r, s, t)
-                - 3. * ((NC2 - 1.) / NC2) * g32 * WC7I(Cqd8I, p, r, s, t)
-                ; //RGE 3
-        for (v = 0; v < NG; v ++) {
-            w = v; //Necessary since RGE 3 uses w as summed index
-            f[c] +=
-                    + (gqI[p][v] * WC7R(Cqd1R, v, r, s, t) + gqR[p][v] * WC7I(Cqd1I, v, r, s, t))
-                    +(gdI[s][v] * WC7R(Cqd1R, p, r, v, t) + gdR[s][v] * WC7I(Cqd1I, p, r, v, t))
-                    +(WC7R(Cqd1R, p, v, s, t) * gqI[v][r] + WC7I(Cqd1I, p, v, s, t) * gqR[v][r])
-                    +(WC7R(Cqd1R, p, r, s, v) * gdI[v][t] + WC7I(Cqd1I, p, r, s, v) * gdR[v][t])
-                    //RGE 2
-                    + EIGHT_THIRDS * g12 * NC * YdYq * delta[s][t]*(
-                    + WC6I(Cqq1I, p, r, w, w) + WC6I(Cqq1I, w, w, p, r)
-                    )
-                    + FOUR_THIRDS * g12 * YdYq * delta[s][t]*(
-                    + WC6I(Cqq1I, p, w, w, r) + WC6I(Cqq1I, w, r, p, w)
-                    )
-                    + 4. * g12 * YdYq * delta[s][t]*(
-                    + WC6I(Cqq3I, p, w, w, r) + WC6I(Cqq3I, w, r, p, w)
-                    )
-                    + EIGHT_THIRDS * g12 * YdYl * WC7I(Clq1I, w, w, p, r) * delta[s][t]
-                    + FOUR_THIRDS * g12 * YdYe * WC7I(CqeI, p, r, w, w) * delta[s][t]
-                    + FOUR_THIRDS * g12 * NC * YuYd * WC7I(Cqu1I, p, r, w, w) * delta[s][t]
-                    + FOUR_THIRDS * g12 * NC * Yd2 * WC7I(Cqd1I, p, r, w, w) * delta[s][t]
-                    + EIGHT_THIRDS * g12 * NC * Yq2 * WC7I(Cqd1I, w, w, s, t) * delta[p][r]
-                    + EIGHT_THIRDS * g12 * YlYq * WC7I(CldI, w, w, s, t) * delta[p][r]
-                    + FOUR_THIRDS * g12 * YeYq * WC7I(CedI, w, w, s, t) * delta[p][r]
-                    + FOUR_THIRDS * g12 * NC * YuYq * WC7I(Cud1I, w, w, s, t) * delta[p][r]
-
-                    + FOUR_THIRDS * g12 * NC * YdYq * delta[p][r]*(
-                    + WC6I(CddI, s, t, w, w) + WC6I(CddI, w, w, s, t)
-                    )
-                    + FOUR_THIRDS * g12 * YdYq * delta[p][r]*(
-                    + WC6I(CddI, s, w, w, t) + WC6I(CddI, w, t, s, w)
-                    )
-                    ; //RGE 3
-            for (w = 0; w < NG; w ++) {
-                f[c] += + (1. / NC)*(
-                        + (yddagR[p][w] * ydR[s][v] - yddagI[p][w] * ydI[s][v]) * WC7I(Cqd1I, v, r, w, t)
-                        +(yddagI[p][w] * ydR[s][v] + yddagR[p][w] * ydI[s][v]) * WC7R(Cqd1R, v, r, w, t)
-                        +(yddagR[v][t] * ydR[w][r] - yddagI[v][t] * ydI[w][r]) * WC7I(Cqd1I, p, v, s, w)
-                        +(yddagI[v][t] * ydR[w][r] + yddagR[v][t] * ydI[w][r]) * WC7R(Cqd1R, p, v, s, w)
-                        +(yuR[w][r] * ydR[s][v] - yuI[w][r] * ydI[s][v]) * WC5(Cquqd1I, v, w, p, t)
-                        +(yuI[w][r] * ydR[s][v] + yuR[w][r] * ydI[s][v]) * WC5(Cquqd1R, v, w, p, t)
-                        -(yudagR[p][w] * yddagR[v][t] - yudagI[p][w] * yddagI[v][t]) * WC5(Cquqd1I, v, w, r, s)
-                        +(yudagI[p][w] * yddagR[v][t] + yudagR[p][w] * yddagI[v][t]) * WC5(Cquqd1R, v, w, r, s)
-                        )
-
-                        -(0.5 / NC2)*(
-                        + (yddagR[p][w] * ydR[s][v] - yddagI[p][w] * ydI[s][v]) * WC7I(Cqd8I, v, r, w, t)
-                        +(yddagI[p][w] * ydR[s][v] + yddagR[p][w] * ydI[s][v]) * WC7R(Cqd8R, v, r, w, t)
-                        +(yddagR[v][t] * ydR[w][r] - yddagI[v][t] * ydI[w][r]) * WC7I(Cqd8I, p, v, s, w)
-                        +(yddagI[v][t] * ydR[w][r] + yddagR[v][t] * ydI[w][r]) * WC7R(Cqd8R, p, v, s, w)
-                        +(yuR[w][r] * ydR[s][v] - yuI[w][r] * ydI[s][v]) * WC5(Cquqd8I, v, w, p, t)
-                        +(yuI[w][r] * ydR[s][v] + yuR[w][r] * ydI[s][v]) * WC5(Cquqd8R, v, w, p, t)
-                        -(yudagR[p][w] * yddagR[v][t] - yudagI[p][w] * yddagI[v][t]) * WC5(Cquqd8I, v, w, r, s)
-                        +(yudagI[p][w] * yddagR[v][t] + yudagR[p][w] * yddagI[v][t]) * WC5(Cquqd8R, v, w, r, s)
-                        )
-
-                        -(2. / NC)*(
-                        + (yddagR[v][t] * ydR[s][w] - yddagI[v][t] * ydI[s][w]) * WC6I(Cqq1I, p, v, w, r)
-                        +(yddagI[v][t] * ydR[s][w] + yddagR[v][t] * ydI[s][w]) * WC6R(Cqq1R, p, v, w, r)
-                        +(yddagR[p][v] * ydR[w][r] - yddagI[p][v] * ydI[w][r]) * WC6I(CddI, v, t, s, w)
-                        +(yddagI[p][v] * ydR[w][r] + yddagR[p][v] * ydI[w][r]) * WC6R(CddR, v, t, s, w)
-                        )
-
-                        -(6. / NC)*(
-                        + (yddagR[v][t] * ydR[s][w] - yddagI[v][t] * ydI[s][w]) * WC6I(Cqq3I, p, v, w, r)
-                        +(yddagI[v][t] * ydR[s][w] + yddagR[v][t] * ydI[s][w]) * WC6R(Cqq3R, p, v, w, r)
-                        )
-
-                        + 0.5 * (
-                        + (yddagR[p][w] * ydR[s][v] - yddagI[p][w] * ydI[s][v]) * WC7I(Cqd8I, v, r, w, t)
-                        +(yddagI[p][w] * ydR[s][v] + yddagR[p][w] * ydI[s][v]) * WC7R(Cqd8R, v, r, w, t)
-                        +(yddagR[v][t] * ydR[w][r] - yddagI[v][t] * ydI[w][r]) * WC7I(Cqd8I, p, v, s, w)
-                        +(yddagI[v][t] * ydR[w][r] + yddagR[v][t] * ydI[w][r]) * WC7R(Cqd8R, p, v, s, w)
-                        )
-
-                        + 0.5 * (
-                        + (ydR[s][w] * yuR[v][r] - ydI[s][w] * yuI[v][r]) * WC5(Cquqd1I, p, v, w, t)
-                        +(ydI[s][w] * yuR[v][r] + ydR[s][w] * yuI[v][r]) * WC5(Cquqd1R, p, v, w, t)
-                        -(yudagR[p][v] * yddagR[w][t] - yudagI[p][v] * yddagI[w][t]) * WC5(Cquqd1I, r, v, w, s)
-                        +(yudagI[p][v] * yddagR[w][t] + yudagR[p][v] * yddagI[w][t]) * WC5(Cquqd1R, r, v, w, s)
-                        +(ydR[s][v] * yuR[w][r] - ydI[s][v] * yuI[w][r]) * WC5(Cquqd8I, v, w, p, t)
-                        +(ydI[s][v] * yuR[w][r] + ydR[s][v] * yuI[w][r]) * WC5(Cquqd8R, v, w, p, t)
-                        -(yudagR[p][w] * yddagR[v][t] - yudagI[p][w] * yddagI[v][t]) * WC5(Cquqd8I, v, w, r, s)
-                        +(yudagI[p][w] * yddagR[v][t] + yudagR[p][w] * yddagI[v][t]) * WC5(Cquqd8R, v, w, r, s)
-                        )
-
-                        - 4. * (
-                        + (yddagR[w][t] * ydR[s][v] - yddagI[w][t] * ydI[s][v]) * WC6I(Cqq1I, p, r, v, w)
-                        +(yddagI[w][t] * ydR[s][v] + yddagR[w][t] * ydI[s][v]) * WC6R(Cqq1R, p, r, v, w)
-                        )
-                        - 2. * (
-                        + (yddagR[p][v] * ydR[w][r] - yddagI[p][v] * ydI[w][r]) * WC6I(CddI, v, w, s, t)
-                        +(yddagI[p][v] * ydR[w][r] + yddagR[p][v] * ydI[w][r]) * WC6R(CddR, v, w, s, t)
-                        )
-
-                        -(
-                        + (yudagR[p][v] * yuR[w][r] - yudagI[p][v] * yuI[w][r]) * WC7I(Cud1I, v, w, s, t)
-                        +(yudagI[p][v] * yuR[w][r] + yudagR[p][v] * yuI[w][r]) * WC7R(Cud1R, v, w, s, t)
-                        )
-                        ; //RGE 2
-            }
-        }
-        f[c] *= loop_factor;
-        c ++;
-    }
-
-
-
-
-    //Cqd8R
-    for (d = 0; d < DWC7R; d ++) {
-        p = WC7R_indices[d][0];
-        r = WC7R_indices[d][1];
-        s = WC7R_indices[d][2];
-        t = WC7R_indices[d][3];
-        f[c] =
-                + 2. * (ydR[s][r] * xidR[p][t] - ydI[s][r] * xidI[p][t])
-                + 2. * (yddagR[p][t] * xidR[r][s] + yddagI[p][t] * xidI[r][s])
-                //RGE 2
-                -(12. * YdYq * g12 + 6. * (NC - (2. / NC)) * g32) * WC7R(Cqd8R, p, r, s, t)
-                - 12. * g32 * WC7R(Cqd1R, p, r, s, t)
-                ; //RGE 3
-        for (v = 0; v < NG; v ++) {
-            w = v; //Necessary since RGE 3 uses w as summed index
-            f[c] +=
-                    + (gqR[p][v] * WC7R(Cqd8R, v, r, s, t) - gqI[p][v] * WC7I(Cqd8I, v, r, s, t))
-                    +(gdR[s][v] * WC7R(Cqd8R, p, r, v, t) - gdI[s][v] * WC7I(Cqd8I, p, r, v, t))
-                    +(WC7R(Cqd8R, p, v, s, t) * gqR[v][r] - WC7I(Cqd8I, p, v, s, t) * gqI[v][r])
-                    +(WC7R(Cqd8R, p, r, s, v) * gdR[v][t] - WC7I(Cqd8I, p, r, s, v) * gdI[v][t])
-                    //RGE 2
-                    + FOUR_THIRDS * g32 * delta[s][t]*(
-                    + WC6R(Cqq1R, p, w, w, r) + WC6R(Cqq1R, w, r, p, w)
-                    )
-                    + 4. * g32 * delta[s][t]*(
-                    + WC6R(Cqq3R, p, w, w, r) + WC6R(Cqq3R, w, r, p, w)
-                    )
-                    + TWO_THIRDS * g32 * WC7R(Cqu8R, p, r, w, w) * delta[s][t]
-                    + TWO_THIRDS * g32 * WC7R(Cqd8R, p, r, w, w) * delta[s][t]
-                    + FOUR_THIRDS * g32 * WC7R(Cqd8R, w, w, s, t) * delta[p][r]
-                    + TWO_THIRDS * g32 * WC7R(Cud8R, w, w, s, t) * delta[p][r]
-                    + FOUR_THIRDS * g32 * delta[p][r]*(
-                    + WC6R(CddR, s, w, w, t) + WC6R(CddR, w, t, s, w)
-                    )
-                    ; //RGE 3
-            for (w = 0; w < NG; w ++) {
-                f[c] += - (1. / NC)*(
-                        + (yddagR[p][w] * ydR[s][v] - yddagI[p][w] * ydI[s][v]) * WC7R(Cqd8R, v, r, w, t)
-                        -(yddagI[p][w] * ydR[s][v] + yddagR[p][w] * ydI[s][v]) * WC7I(Cqd8I, v, r, w, t)
-                        +(yddagR[v][t] * ydR[w][r] - yddagI[v][t] * ydI[w][r]) * WC7R(Cqd8R, p, v, s, w)
-                        -(yddagI[v][t] * ydR[w][r] + yddagR[v][t] * ydI[w][r]) * WC7I(Cqd8I, p, v, s, w)
-                        +(yuR[w][r] * ydR[s][v] - yuI[w][r] * ydI[s][v]) * WC5(Cquqd8R, v, w, p, t)
-                        -(yuI[w][r] * ydR[s][v] + yuR[w][r] * ydI[s][v]) * WC5(Cquqd8I, v, w, p, t)
-                        +(yudagR[p][w] * yddagR[v][t] - yudagI[p][w] * yddagI[v][t]) * WC5(Cquqd8R, v, w, r, s)
-                        +(yudagI[p][w] * yddagR[v][t] + yudagR[p][w] * yddagI[v][t]) * WC5(Cquqd8I, v, w, r, s)
-                        )
-                        + 2. * (
-                        + (
-                        + (yuR[w][r] * ydR[s][v] - yuI[w][r] * ydI[s][v]) * WC5(Cquqd1R, v, w, p, t)
-                        -(yuI[w][r] * ydR[s][v] + yuR[w][r] * ydI[s][v]) * WC5(Cquqd1I, v, w, p, t)
-                        +(yudagR[p][w] * yddagR[v][t] - yudagI[p][w] * yddagI[v][t]) * WC5(Cquqd1R, v, w, r, s)
-                        +(yudagI[p][w] * yddagR[v][t] + yudagR[p][w] * yddagI[v][t]) * WC5(Cquqd1I, v, w, r, s)
-                        )
-                        + 0.25 * (
-                        + (yuR[v][r] * ydR[s][w] - yuI[v][r] * ydI[s][w]) * WC5(Cquqd8R, p, v, w, t)
-                        -(yuI[v][r] * ydR[s][w] + yuR[v][r] * ydI[s][w]) * WC5(Cquqd8I, p, v, w, t)
-                        +(yudagR[p][v] * yddagR[w][t] - yudagI[p][v] * yddagI[w][t]) * WC5(Cquqd8R, r, v, w, s)
-                        +(yudagI[p][v] * yddagR[w][t] + yudagR[p][v] * yddagI[w][t]) * WC5(Cquqd8I, r, v, w, s)
-                        )
-                        )
-
-                        - 2. * (
-                        + 2. * (
-                        + (yddagR[v][t] * ydR[s][w] - yddagI[v][t] * ydI[s][w]) * WC6R(Cqq1R, p, v, w, r)
-                        -(yddagI[v][t] * ydR[s][w] + yddagR[v][t] * ydI[s][w]) * WC6I(Cqq1I, p, v, w, r)
-                        )
-                        -(
-                        + (yddagR[p][w] * ydR[s][v] - yddagI[p][w] * ydI[s][v]) * WC7R(Cqd1R, v, r, w, t)
-                        -(yddagI[p][w] * ydR[s][v] + yddagR[p][w] * ydI[s][v]) * WC7I(Cqd1I, v, r, w, t)
-                        )
-                        -(
-                        + (yddagR[v][t] * ydR[w][r] - yddagI[v][t] * ydI[w][r]) * WC7R(Cqd1R, p, v, s, w)
-                        -(yddagI[v][t] * ydR[w][r] + yddagR[v][t] * ydI[w][r]) * WC7I(Cqd1I, p, v, s, w)
-                        )
-                        )
-                        - 4. * (
-                        + (yddagR[p][v] * ydR[w][r] - yddagI[p][v] * ydI[w][r]) * WC6R(CddR, v, t, s, w)
-                        -(yddagI[p][v] * ydR[w][r] + yddagR[p][v] * ydI[w][r]) * WC6I(CddI, v, t, s, w)
-                        )
-                        - 12. * (
-                        + (yddagR[v][t] * ydR[s][w] - yddagI[v][t] * ydI[s][w]) * WC6R(Cqq3R, p, v, w, r)
-                        -(yddagI[v][t] * ydR[s][w] + yddagR[v][t] * ydI[s][w]) * WC6I(Cqq3I, p, v, w, r)
-                        )
-                        -(
-                        + (yudagR[p][v] * yuR[w][r] - yudagI[p][v] * yuI[w][r]) * WC7R(Cud8R, v, w, s, t)
-                        -(yudagI[p][v] * yuR[w][r] + yudagR[p][v] * yuI[w][r]) * WC7I(Cud8I, v, w, s, t)
-                        )
-                        ; //RGE 2
-            }
-        }
-        f[c] *= loop_factor;
-        c ++;
-    }
-    //Cqd8I
-    for (d = 0; d < DWC7I; d ++) {
-        p = WC7I_indices[d][0];
-        r = WC7I_indices[d][1];
-        s = WC7I_indices[d][2];
-        t = WC7I_indices[d][3];
-        f[c] =
-                + 2. * (ydI[s][r] * xidR[p][t] + ydR[s][r] * xidI[p][t])
-                + 2. * (yddagI[p][t] * xidR[r][s] - yddagR[p][t] * xidI[r][s])
-                //RGE 2
-                -(12. * YdYq * g12 + 6. * (NC - (2. / NC)) * g32) * WC7I(Cqd8I, p, r, s, t)
-                - 12. * g32 * WC7I(Cqd1I, p, r, s, t)
-                ; //RGE 3
-        for (v = 0; v < NG; v ++) {
-            w = v; //Necessary since RGE 3 uses w as summed index
-            f[c] +=
-                    + (gqI[p][v] * WC7R(Cqd8R, v, r, s, t) + gqR[p][v] * WC7I(Cqd8I, v, r, s, t))
-                    +(gdI[s][v] * WC7R(Cqd8R, p, r, v, t) + gdR[s][v] * WC7I(Cqd8I, p, r, v, t))
-                    +(WC7R(Cqd8R, p, v, s, t) * gqI[v][r] + WC7I(Cqd8I, p, v, s, t) * gqR[v][r])
-                    +(WC7R(Cqd8R, p, r, s, v) * gdI[v][t] + WC7I(Cqd8I, p, r, s, v) * gdR[v][t])
-                    //RGE 2
-                    + FOUR_THIRDS * g32 * delta[s][t]*(
-                    + WC6I(Cqq1I, p, w, w, r) + WC6I(Cqq1I, w, r, p, w)
-                    )
-                    + 4. * g32 * delta[s][t]*(
-                    + WC6I(Cqq3I, p, w, w, r) + WC6I(Cqq3I, w, r, p, w)
-                    )
-                    + TWO_THIRDS * g32 * WC7I(Cqu8I, p, r, w, w) * delta[s][t]
-                    + TWO_THIRDS * g32 * WC7I(Cqd8I, p, r, w, w) * delta[s][t]
-                    + FOUR_THIRDS * g32 * WC7I(Cqd8I, w, w, s, t) * delta[p][r]
-                    + TWO_THIRDS * g32 * WC7I(Cud8I, w, w, s, t) * delta[p][r]
-                    + FOUR_THIRDS * g32 * delta[p][r]*(
-                    + WC6I(CddI, s, w, w, t) + WC6I(CddI, w, t, s, w)
-                    )
-                    ;
-            for (w = 0; w < NG; w ++) {
-                f[c] += - (1. / NC)*(
-                        + (yddagR[p][w] * ydR[s][v] - yddagI[p][w] * ydI[s][v]) * WC7I(Cqd8I, v, r, w, t)
-                        +(yddagI[p][w] * ydR[s][v] + yddagR[p][w] * ydI[s][v]) * WC7R(Cqd8R, v, r, w, t)
-                        +(yddagR[v][t] * ydR[w][r] - yddagI[v][t] * ydI[w][r]) * WC7I(Cqd8I, p, v, s, w)
-                        +(yddagI[v][t] * ydR[w][r] + yddagR[v][t] * ydI[w][r]) * WC7R(Cqd8R, p, v, s, w)
-                        +(yuR[w][r] * ydR[s][v] - yuI[w][r] * ydI[s][v]) * WC5(Cquqd8I, v, w, p, t)
-                        +(yuI[w][r] * ydR[s][v] + yuR[w][r] * ydI[s][v]) * WC5(Cquqd8R, v, w, p, t)
-                        -(yudagR[p][w] * yddagR[v][t] - yudagI[p][w] * yddagI[v][t]) * WC5(Cquqd8I, v, w, r, s)
-                        +(yudagI[p][w] * yddagR[v][t] + yudagR[p][w] * yddagI[v][t]) * WC5(Cquqd8R, v, w, r, s)
-                        )
-                        + 2. * (
-                        + (
-                        + (yuR[w][r] * ydR[s][v] - yuI[w][r] * ydI[s][v]) * WC5(Cquqd1I, v, w, p, t)
-                        +(yuI[w][r] * ydR[s][v] + yuR[w][r] * ydI[s][v]) * WC5(Cquqd1R, v, w, p, t)
-                        -(yudagR[p][w] * yddagR[v][t] - yudagI[p][w] * yddagI[v][t]) * WC5(Cquqd1I, v, w, r, s)
-                        +(yudagI[p][w] * yddagR[v][t] + yudagR[p][w] * yddagI[v][t]) * WC5(Cquqd1R, v, w, r, s)
-                        )
-                        + 0.25 * (
-                        + (yuR[v][r] * ydR[s][w] - yuI[v][r] * ydI[s][w]) * WC5(Cquqd8I, p, v, w, t)
-                        +(yuI[v][r] * ydR[s][w] + yuR[v][r] * ydI[s][w]) * WC5(Cquqd8R, p, v, w, t)
-                        -(yudagR[p][v] * yddagR[w][t] - yudagI[p][v] * yddagI[w][t]) * WC5(Cquqd8I, r, v, w, s)
-                        +(yudagI[p][v] * yddagR[w][t] + yudagR[p][v] * yddagI[w][t]) * WC5(Cquqd8R, r, v, w, s)
-                        )
-                        )
-
-                        - 2. * (
-                        + 2. * (
-                        + (yddagR[v][t] * ydR[s][w] - yddagI[v][t] * ydI[s][w]) * WC6I(Cqq1I, p, v, w, r)
-                        +(yddagI[v][t] * ydR[s][w] + yddagR[v][t] * ydI[s][w]) * WC6R(Cqq1R, p, v, w, r)
-                        )
-                        -(
-                        + (yddagR[p][w] * ydR[s][v] - yddagI[p][w] * ydI[s][v]) * WC7I(Cqd1I, v, r, w, t)
-                        +(yddagI[p][w] * ydR[s][v] + yddagR[p][w] * ydI[s][v]) * WC7R(Cqd1R, v, r, w, t)
-                        )
-                        -(
-                        + (yddagR[v][t] * ydR[w][r] - yddagI[v][t] * ydI[w][r]) * WC7I(Cqd1I, p, v, s, w)
-                        +(yddagI[v][t] * ydR[w][r] + yddagR[v][t] * ydI[w][r]) * WC7R(Cqd1R, p, v, s, w)
-                        )
-                        )
-
-                        - 4. * (
-                        + (yddagR[p][v] * ydR[w][r] - yddagI[p][v] * ydI[w][r]) * WC6I(CddI, v, t, s, w)
-                        +(yddagI[p][v] * ydR[w][r] + yddagR[p][v] * ydI[w][r]) * WC6R(CddR, v, t, s, w)
-                        )
-                        - 12. * (
-                        + (yddagR[v][t] * ydR[s][w] - yddagI[v][t] * ydI[s][w]) * WC6I(Cqq3I, p, v, w, r)
-                        +(yddagI[v][t] * ydR[s][w] + yddagR[v][t] * ydI[s][w]) * WC6R(Cqq3R, p, v, w, r)
-                        )
-                        -(
-                        + (yudagR[p][v] * yuR[w][r] - yudagI[p][v] * yuI[w][r]) * WC7I(Cud8I, v, w, s, t)
-                        +(yudagI[p][v] * yuR[w][r] + yudagR[p][v] * yuI[w][r]) * WC7R(Cud8R, v, w, s, t)
-                        )
-                        ; //RGE 2
-            }
-        }
-        f[c] *= loop_factor;
-        c ++;
-    }
-
-
-    //----------------------RGE SMEFT class 8_LRRL----------------------
-    for (p = 0; p < NG; p ++) {
-        for (r = 0; r < NG; r ++) {
-            for (s = 0; s < NG; s ++) {
-                for (t = 0; t < NG; t ++) {
-                    //CledqR
-                    f[c] = - 2. * (
-                            + (ydR[s][t] * xieR[p][r] - ydI[s][t] * xieI[p][r])
-                            +(yedagR[p][r] * xidR[t][s] + yedagI[p][r] * xidI[t][s])
-                            ) //RGE 2
-                            -(
-                            6. * (Yd * (Yq - Ye) + Ye * (Ye + Yq)) * g12
-                            + 3. * (NC - (1. / NC)) * g32
-                            ) * WC5(CledqR, p, r, s, t); //RGE 3
-                    //CledqI
-                    f[c + NG * NG * NG * NG] = - 2. * (
-                            + (ydI[s][t] * xieR[p][r] + ydR[s][t] * xieI[p][r])
-                            +(yedagI[p][r] * xidR[t][s] - yedagR[p][r] * xidI[t][s])
-                            ) //RGE 2
-                            -(
-                            6. * (Yd * (Yq - Ye) + Ye * (Ye + Yq)) * g12
-                            + 3. * (NC - (1. / NC)) * g32
-                            ) * WC5(CledqI, p, r, s, t); //RGE 3
-
-                    //Entries with 1 summed index
-                    for (v = 0; v < NG; v ++) {
-                        //CledqR
-                        f[c] +=
-                                + (glR[p][v] * WC5(CledqR, v, r, s, t) - glI[p][v] * WC5(CledqI, v, r, s, t))
-                                +(gdR[s][v] * WC5(CledqR, p, r, v, t) - gdI[s][v] * WC5(CledqI, p, r, v, t))
-                                +(WC5(CledqR, p, v, s, t) * geR[v][r] - WC5(CledqI, p, v, s, t) * geI[v][r])
-                                +(WC5(CledqR, p, r, s, v) * gqR[v][t] - WC5(CledqI, p, r, s, v) * gqI[v][t])
-                                ; //RGE 2
-                        //CledqI
-                        f[c + NG * NG * NG * NG] +=
-                                + (glI[p][v] * WC5(CledqR, v, r, s, t) + glR[p][v] * WC5(CledqI, v, r, s, t))
-                                +(gdI[s][v] * WC5(CledqR, p, r, v, t) + gdR[s][v] * WC5(CledqI, p, r, v, t))
-                                +(WC5(CledqR, p, v, s, t) * geI[v][r] + WC5(CledqI, p, v, s, t) * geR[v][r])
-                                +(WC5(CledqR, p, r, s, v) * gqI[v][t] + WC5(CledqI, p, r, s, v) * gqR[v][t])
-                                ; //RGE 2
-                        for (w = 0; w < NG; w ++) {
-                            //CledqR
-                            f[c] += 2. * (
-                                    + (yedagR[p][v] * ydR[w][t] - yedagI[p][v] * ydI[w][t]) * WC7R(CedR, v, r, s, w)
-                                    -(yedagI[p][v] * ydR[w][t] + yedagR[p][v] * ydI[w][t]) * WC7I(CedI, v, r, s, w))
-                                    - 2. * (
-                                    + (yedagR[v][r] * ydR[w][t] - yedagI[v][r] * ydI[w][t]) * WC7R(CldR, p, v, s, w)
-                                    -(yedagI[v][r] * ydR[w][t] + yedagR[v][r] * ydI[w][t]) * WC7I(CldI, p, v, s, w))
-                                    + 2. * (
-                                    + (yedagR[v][r] * ydR[s][w] - yedagI[v][r] * ydI[s][w]) * WC7R(Clq1R, p, v, w, t)
-                                    -(yedagI[v][r] * ydR[s][w] + yedagR[v][r] * ydI[s][w]) * WC7I(Clq1I, p, v, w, t))
-                                    + 6. * (
-                                    + (yedagR[v][r] * ydR[s][w] - yedagI[v][r] * ydI[s][w]) * WC7R(Clq3R, p, v, w, t)
-                                    -(yedagI[v][r] * ydR[s][w] + yedagR[v][r] * ydI[s][w]) * WC7I(Clq3I, p, v, w, t))
-                                    - 2. * (
-                                    + (yedagR[p][w] * ydR[s][v] - yedagI[p][w] * ydI[s][v]) * WC7R(CqeR, v, t, w, r)
-                                    -(yedagI[p][w] * ydR[s][v] + yedagR[p][w] * ydI[s][v]) * WC7I(CqeI, v, t, w, r))
-                                    + 2. * (
-                                    + (ydR[s][v] * yuR[w][t] - ydI[s][v] * yuI[w][t]) * WC5(Clequ1R, p, r, v, w)
-                                    -(ydI[s][v] * yuR[w][t] + ydR[s][v] * yuI[w][t]) * WC5(Clequ1I, p, r, v, w))
-                                    ; //RGE 2
-                            //CledqI
-                            f[c + NG * NG * NG * NG] += 2. * (
-                                    + (yedagR[p][v] * ydR[w][t] - yedagI[p][v] * ydI[w][t]) * WC7I(CedI, v, r, s, w)
-                                    +(yedagI[p][v] * ydR[w][t] + yedagR[p][v] * ydI[w][t]) * WC7R(CedR, v, r, s, w))
-                                    - 2. * (
-                                    + (yedagR[v][r] * ydR[w][t] - yedagI[v][r] * ydI[w][t]) * WC7I(CldI, p, v, s, w)
-                                    +(yedagI[v][r] * ydR[w][t] + yedagR[v][r] * ydI[w][t]) * WC7R(CldR, p, v, s, w))
-                                    + 2. * (
-                                    + (yedagR[v][r] * ydR[s][w] - yedagI[v][r] * ydI[s][w]) * WC7I(Clq1I, p, v, w, t)
-                                    +(yedagI[v][r] * ydR[s][w] + yedagR[v][r] * ydI[s][w]) * WC7R(Clq1R, p, v, w, t))
-                                    + 6. * (
-                                    + (yedagR[v][r] * ydR[s][w] - yedagI[v][r] * ydI[s][w]) * WC7I(Clq3I, p, v, w, t)
-                                    +(yedagI[v][r] * ydR[s][w] + yedagR[v][r] * ydI[s][w]) * WC7R(Clq3R, p, v, w, t))
-                                    - 2. * (
-                                    + (yedagR[p][w] * ydR[s][v] - yedagI[p][w] * ydI[s][v]) * WC7I(CqeI, v, t, w, r)
-                                    +(yedagI[p][w] * ydR[s][v] + yedagR[p][w] * ydI[s][v]) * WC7R(CqeR, v, t, w, r))
-                                    + 2. * (
-                                    + (ydR[s][v] * yuR[w][t] - ydI[s][v] * yuI[w][t]) * WC5(Clequ1I, p, r, v, w)
-                                    +(ydI[s][v] * yuR[w][t] + ydR[s][v] * yuI[w][t]) * WC5(Clequ1R, p, r, v, w))
-                                    ; //RGE 2
-                        }
-                    }
-
-                    f[c] *= loop_factor;
-                    f[c + NG * NG * NG * NG] *= loop_factor;
-                    c ++;
-                }
-            }
-        }
-    }
-    c += NG * NG * NG * NG;
-
-
-    //----------------------RGE SMEFT class 8_LRLR----------------------
-    for (p = 0; p < NG; p ++) {
-        for (r = 0; r < NG; r ++) {
-            for (s = 0; s < NG; s ++) {
-                for (t = 0; t < NG; t ++) {
-                    count = 0;
-                    //Cquqd1R
-                    f[c + count * NG * NG * NG * NG] =
-                            - 2. * (yudagR[p][r] * xidR[s][t] - yudagI[p][r] * xidI[s][t])
-                            - 2. * (yddagR[s][t] * xiuR[p][r] - yddagI[s][t] * xiuI[p][r])
-                            //RGE 2
-                            + 4. * g1 * (Yq + Yu)*
-                            (WC1(CdBR, s, t) * yudagR[p][r] - WC1(CdBI, s, t) * yudagI[p][r])
-                            - 6. * g2 *
-                            (WC1(CdWR, s, t) * yudagR[p][r] - WC1(CdWI, s, t) * yudagI[p][r])
-                            -(8. / NC) * g1 * (Yq + Yu)*
-                            (WC1(CdBR, p, t) * yudagR[s][r] - WC1(CdBI, p, t) * yudagI[s][r])
-                            +(12. / NC) * g2 *
-                            (WC1(CdWR, p, t) * yudagR[s][r] - WC1(CdWI, p, t) * yudagI[s][r])
-                            - 8. * ((NC2 - 1.) / NC2) * g3 *
-                            (WC1(CdGR, p, t) * yudagR[s][r] - WC1(CdGI, p, t) * yudagI[s][r])
-
-                            + 4. * g1 * (Yq + Yd)*
-                            (WC1(CuBR, p, r) * yddagR[s][t] - WC1(CuBI, p, r) * yddagI[s][t])
-                            - 6. * g2 *
-                            (WC1(CuWR, p, r) * yddagR[s][t] - WC1(CuWI, p, r) * yddagI[s][t])
-                            -(8. / NC) * g1 * (Yq + Yd)*
-                            (WC1(CuBR, s, r) * yddagR[p][t] - WC1(CuBI, s, r) * yddagI[p][t])
-                            +(12. / NC) * g2 *
-                            (WC1(CuWR, s, r) * yddagR[p][t] - WC1(CuWI, s, r) * yddagI[p][t])
-                            - 8. * ((NC2 - 1.) / NC2) * g3 *
-                            (WC1(CuGR, s, r) * yddagR[p][t] - WC1(CuGI, s, r) * yddagI[p][t])
-
-                            - 0.5 * (
-                            (3. * Yd2 + 2. * YuYd + 3. * Yu2) * g12 + 3. * g22
-                            + 12. * (NC - (1. / NC)) * g32) * WC5(Cquqd1R, p, r, s, t)
-
-                            -(1. / NC)*(
-                            + (3. * Yd2 + 10 * YuYd + 3. * Yu2) * g12 - 3. * g22
-                            + 8. * (NC - (1. / NC)) * g32
-                            ) * WC5(Cquqd1R, s, r, p, t)
-
-                            - 0.5 * (1. - (1. / NC2))*(
-                            (3. * Yd2 + 10. * YuYd + 3. * Yu2) * g12
-                            - 3. * g22 + 4. * (NC - (2. / NC)) * g32) * WC5(Cquqd8R, s, r, p, t)
-                            + 2. * (1. - (1. / NC2)) * g32 * WC5(Cquqd8R, p, r, s, t)
-                            //RGE 3
-                            ;
-                    count ++;
-                    //Cquqd1I
-                    f[c + count * NG * NG * NG * NG] =
-                            - 2. * (yudagI[p][r] * xidR[s][t] + yudagR[p][r] * xidI[s][t])
-                            - 2. * (yddagI[s][t] * xiuR[p][r] + yddagR[s][t] * xiuI[p][r])
-                            //RGE 2
-                            + 4. * g1 * (Yq + Yu)*
-                            (WC1(CdBR, s, t) * yudagI[p][r] + WC1(CdBI, s, t) * yudagR[p][r])
-                            - 6. * g2 *
-                            (WC1(CdWR, s, t) * yudagI[p][r] + WC1(CdWI, s, t) * yudagR[p][r])
-                            -(8. / NC) * g1 * (Yq + Yu)*
-                            (WC1(CdBR, p, t) * yudagI[s][r] + WC1(CdBI, p, t) * yudagR[s][r])
-                            +(12. / NC) * g2 *
-                            (WC1(CdWR, p, t) * yudagI[s][r] + WC1(CdWI, p, t) * yudagR[s][r])
-                            - 8. * ((NC2 - 1.) / NC2) * g3 *
-                            (WC1(CdGR, p, t) * yudagI[s][r] + WC1(CdGI, p, t) * yudagR[s][r])
-
-                            + 4. * g1 * (Yq + Yd)*
-                            (WC1(CuBR, p, r) * yddagI[s][t] + WC1(CuBI, p, r) * yddagR[s][t])
-                            - 6. * g2 *
-                            (WC1(CuWR, p, r) * yddagI[s][t] + WC1(CuWI, p, r) * yddagR[s][t])
-                            -(8. / NC) * g1 * (Yq + Yd)*
-                            (WC1(CuBR, s, r) * yddagI[p][t] + WC1(CuBI, s, r) * yddagR[p][t])
-                            +(12. / NC) * g2 *
-                            (WC1(CuWR, s, r) * yddagI[p][t] + WC1(CuWI, s, r) * yddagR[p][t])
-                            - 8. * ((NC2 - 1.) / NC2) * g3 *
-                            (WC1(CuGR, s, r) * yddagI[p][t] + WC1(CuGI, s, r) * yddagR[p][t])
-
-                            - 0.5 * ((3. * Yd2 + 2. * YuYd + 3. * Yu2) * g12 + 3. * g22
-                            + 12. * (NC - (1. / NC)) * g32) * WC5(Cquqd1I, p, r, s, t)
-                            -(1. / NC)*(
-                            + (3. * Yd2 + 10 * YuYd + 3. * Yu2) * g12 - 3. * g22
-                            + 8. * (NC - (1. / NC)) * g32
-                            ) * WC5(Cquqd1I, s, r, p, t)
-                            - 0.5 * (1 - (1. / NC2))*((3. * Yd2 + 10. * YuYd + 3. * Yu2) * g12
-                            - 3. * g22 + 4. * (NC - (2. / NC)) * g32) * WC5(Cquqd8I, s, r, p, t)
-                            + 2. * (1. - (1. / NC2)) * g32 * WC5(Cquqd8I, p, r, s, t)
-                            //RGE 3
-                            ;
-                    count ++;
-
-
-                    //Cquqd8R
-                    f[c + count * NG * NG * NG * NG] = + 8. * g3 *
-                            (WC1(CdGR, s, t) * yudagR[p][r] - WC1(CdGI, s, t) * yudagI[p][r])
-                            - 16. * g1 * (Yq + Yu)*
-                            (WC1(CdBR, p, t) * yudagR[s][r] - WC1(CdBI, p, t) * yudagI[s][r])
-                            + 24. * g2 *
-                            (WC1(CdWR, p, t) * yudagR[s][r] - WC1(CdWI, p, t) * yudagI[s][r])
-                            +(16. / NC) * g3 *
-                            (WC1(CdGR, p, t) * yudagR[s][r] - WC1(CdGI, p, t) * yudagI[s][r])
-
-                            + 8. * g3 *
-                            (WC1(CuGR, p, r) * yddagR[s][t] - WC1(CuGI, p, r) * yddagI[s][t])
-                            - 16. * g1 * (Yq + Yd)*
-                            (WC1(CuBR, s, r) * yddagR[p][t] - WC1(CuBI, s, r) * yddagI[p][t])
-                            + 24. * g2 *
-                            (WC1(CuWR, s, r) * yddagR[p][t] - WC1(CuWI, s, r) * yddagI[p][t])
-                            +(16. / NC) * g3 *
-                            (WC1(CuGR, s, r) * yddagR[p][t] - WC1(CuGI, s, r) * yddagI[p][t])
-
-                            + 8. * g32 * WC5(Cquqd1R, p, r, s, t)
-                            +(- 2. * (3. * Yd2 + 10. * YuYd + 3. * Yu2) * g12 + 6. * g22
-                            + (16. / NC) * g32) * WC5(Cquqd1R, s, r, p, t)
-
-                            +((- 1.5 * Yd2 - YuYd - 1.5 * Yu2) * g12 - 1.5 * g22
-                            + 2. * (NC - (1. / NC)) * g32) * WC5(Cquqd8R, p, r, s, t)
-
-                            +(1 / NC)*(
-                            (3. * Yd2 + 10. * YuYd + 3. * Yu2) * g12 - 3. * g22
-                            + 4. * (- NC - 2. / NC) * g32) * WC5(Cquqd8R, s, r, p, t)
-                            ; //RGE 3
-                    count ++;
-                    //Cquqd8I
-                    f[c + count * NG * NG * NG * NG] = + 8. * g3 *
-                            (WC1(CdGR, s, t) * yudagI[p][r] + WC1(CdGI, s, t) * yudagR[p][r])
-                            - 16. * g1 * (Yq + Yu)*
-                            (WC1(CdBR, p, t) * yudagI[s][r] + WC1(CdBI, p, t) * yudagR[s][r])
-                            + 24. * g2 *
-                            (WC1(CdWR, p, t) * yudagI[s][r] + WC1(CdWI, p, t) * yudagR[s][r])
-                            +(16. / NC) * g3 *
-                            (WC1(CdGR, p, t) * yudagI[s][r] + WC1(CdGI, p, t) * yudagR[s][r])
-
-                            + 8. * g3 *
-                            (WC1(CuGR, p, r) * yddagI[s][t] + WC1(CuGI, p, r) * yddagR[s][t])
-                            - 16. * g1 * (Yq + Yd)*
-                            (WC1(CuBR, s, r) * yddagI[p][t] + WC1(CuBI, s, r) * yddagR[p][t])
-                            + 24. * g2 *
-                            (WC1(CuWR, s, r) * yddagI[p][t] + WC1(CuWI, s, r) * yddagR[p][t])
-                            +(16. / NC) * g3 *
-                            (WC1(CuGR, s, r) * yddagI[p][t] + WC1(CuGI, s, r) * yddagR[p][t])
-
-                            + 8. * g32 * WC5(Cquqd1I, p, r, s, t)
-                            +(- 2. * (3. * Yd2 + 10. * YuYd + 3. * Yu2) * g12 + 6. * g22
-                            + (16. / NC) * g32) * WC5(Cquqd1I, s, r, p, t)
-                            +((- 1.5 * Yd2 - YuYd - 1.5 * Yu2) * g12 - 1.5 * g22
-                            + 2. * (NC - (1. / NC)) * g32) * WC5(Cquqd8I, p, r, s, t)
-
-                            +(1. / NC)*((3. * Yd2 + 10. * YuYd + 3. * Yu2) * g12 - 3. * g22
-                            + 4. * (- NC - 2. / NC) * g32) * WC5(Cquqd8I, s, r, p, t)
-                            ; //RGE 3
-                    count ++;
-                    //Clequ1R
-                    f[c + count * NG * NG * NG * NG] =
-                            + 2. * (yudagR[s][t] * xieR[p][r] - yudagI[s][t] * xieI[p][r])
-                            + 2. * (yedagR[p][r] * xiuR[s][t] - yedagI[p][r] * xiuI[s][t])
-                            //RGE 2
-                            -(6. * (Ye2 + Ye * (Yu - Yq) + YuYq) * g12
-                            + 3. * (NC - (1. / NC)) * g32) * WC5(Clequ1R, p, r, s, t)
-                            -(24. * (Yu + Yq)*(2. * Ye - Yq + Yu) * g12 - 18. * g22) * WC5(Clequ3R, p, r, s, t)
-                            ; //RGE 3
-                    count ++;
-                    //Clequ1I
-                    f[c + count * NG * NG * NG * NG] =
-                            + 2. * (yudagI[s][t] * xieR[p][r] + yudagR[s][t] * xieI[p][r])
-                            + 2. * (yedagI[p][r] * xiuR[s][t] + yedagR[p][r] * xiuI[s][t])
-                            //RGE 2
-                            -(6. * (Ye2 + Ye * (Yu - Yq) + YuYq) * g12
-                            + 3. * (NC - (1 / NC)) * g32) * WC5(Clequ1I, p, r, s, t)
-                            -(24. * (Yu + Yq)*(2. * Ye - Yq + Yu) * g12 - 18. * g22) * WC5(Clequ3I, p, r, s, t)
-                            ; //RGE 3
-                    count ++;
-                    //Clequ3R
-                    f[c + count * NG * NG * NG * NG] = g1 * (Yq + Yu)*
-                            (WC1(CeBR, p, r) * yudagR[s][t] - WC1(CeBI, p, r) * yudagI[s][t])
-                            - 1.5 * g2 *
-                            (WC1(CuWR, s, t) * yedagR[p][r] - WC1(CuWI, s, t) * yedagI[p][r])
-                            + g1 * (Yl + Ye)*
-                            (WC1(CuBR, s, t) * yedagR[p][r] - WC1(CuBI, s, t) * yedagI[p][r])
-                            - 1.5 * g2 *
-                            (WC1(CeWR, p, r) * yudagR[s][t] - WC1(CeWI, p, r) * yudagI[s][t])
-
-                            +((2. * (Ye2 - YeYq + YuYe - 2. * Yq2 + 5. * YuYq - 2. * Yu2) * g12 - 3. * g22)
-                            +(NC - (1 / NC)) * g32) * WC5(Clequ3R, p, r, s, t)
-
-                            + 0.125 * (- 4. * (Yq + Yu)*(2. * Ye - Yq + Yu) * g12 + 3. * g22) * WC5(Clequ1R, p, r, s, t)
-
-                            ; //RGE 3
-                    count ++;
-                    //Clequ3I
-                    f[c + count * NG * NG * NG * NG] = g1 * (Yq + Yu)*
-                            (WC1(CeBR, p, r) * yudagI[s][t] + WC1(CeBI, p, r) * yudagR[s][t])
-                            - 1.5 * g2 *
-                            (WC1(CuWR, s, t) * yedagI[p][r] + WC1(CuWI, s, t) * yedagR[p][r])
-                            + g1 * (Yl + Ye)*
-                            (WC1(CuBR, s, t) * yedagI[p][r] + WC1(CuBI, s, t) * yedagR[p][r])
-                            - 1.5 * g2 *
-                            (WC1(CeWR, p, r) * yudagI[s][t] + WC1(CeWI, p, r) * yudagR[s][t])
-
-                            +((2. * (Ye2 - YeYq + YuYe - 2. * Yq2 + 5. * YuYq - 2. * Yu2) * g12 - 3. * g22)
-                            +(NC - (1 / NC)) * g32) * WC5(Clequ3I, p, r, s, t)
-
-                            + 0.125 * (- 4. * (Yq + Yu)*(2. * Ye - Yq + Yu) * g12 + 3. * g22) * WC5(Clequ1I, p, r, s, t)
-
-                            ; //RGE 3
-                    count ++;
-                    //Entries with 1 summed index
-                    for (v = 0; v < NG; v ++) {
-                        count = 0;
-                        //Cquqd1R
-                        f[c + count * NG * NG * NG * NG] +=
-                                + (gqR[p][v] * WC5(Cquqd1R, v, r, s, t) - gqI[p][v] * WC5(Cquqd1I, v, r, s, t))
-                                +(gqR[s][v] * WC5(Cquqd1R, p, r, v, t) - gqI[s][v] * WC5(Cquqd1I, p, r, v, t))
-                                +(WC5(Cquqd1R, p, v, s, t) * guR[v][r] - WC5(Cquqd1I, p, v, s, t) * guI[v][r])
-                                +(WC5(Cquqd1R, p, r, s, v) * gdR[v][t] - WC5(Cquqd1I, p, r, s, v) * gdI[v][t])
-                                ; //RGE 2
-                        count ++;
-                        //Cquqd1I
-                        f[c + count * NG * NG * NG * NG] +=
-                                + (gqI[p][v] * WC5(Cquqd1R, v, r, s, t) + gqR[p][v] * WC5(Cquqd1I, v, r, s, t))
-                                +(gqI[s][v] * WC5(Cquqd1R, p, r, v, t) + gqR[s][v] * WC5(Cquqd1I, p, r, v, t))
-                                +(WC5(Cquqd1R, p, v, s, t) * guI[v][r] + WC5(Cquqd1I, p, v, s, t) * guR[v][r])
-                                +(WC5(Cquqd1R, p, r, s, v) * gdI[v][t] + WC5(Cquqd1I, p, r, s, v) * gdR[v][t])
-                                ; //RGE 2
-                        count ++;
-                        //Cquqd8R
-                        f[c + count * NG * NG * NG * NG] +=
-                                + (gqR[p][v] * WC5(Cquqd8R, v, r, s, t) - gqI[p][v] * WC5(Cquqd8I, v, r, s, t))
-                                +(gqR[s][v] * WC5(Cquqd8R, p, r, v, t) - gqI[s][v] * WC5(Cquqd8I, p, r, v, t))
-                                +(WC5(Cquqd8R, p, v, s, t) * guR[v][r] - WC5(Cquqd8I, p, v, s, t) * guI[v][r])
-                                +(WC5(Cquqd8R, p, r, s, v) * gdR[v][t] - WC5(Cquqd8I, p, r, s, v) * gdI[v][t])
-                                ; //RGE 2;
-                        count ++;
-                        //Cquqd8I
-                        f[c + count * NG * NG * NG * NG] +=
-                                + (gqI[p][v] * WC5(Cquqd8R, v, r, s, t) + gqR[p][v] * WC5(Cquqd8I, v, r, s, t))
-                                +(gqI[s][v] * WC5(Cquqd8R, p, r, v, t) + gqR[s][v] * WC5(Cquqd8I, p, r, v, t))
-                                +(WC5(Cquqd8R, p, v, s, t) * guI[v][r] + WC5(Cquqd8I, p, v, s, t) * guR[v][r])
-                                +(WC5(Cquqd8R, p, r, s, v) * gdI[v][t] + WC5(Cquqd8I, p, r, s, v) * gdR[v][t])
-                                ; //RGE 2
-                        count ++;
-                        //Clequ1R
-                        f[c + count * NG * NG * NG * NG] +=
-                                + (glR[p][v] * WC5(Clequ1R, v, r, s, t) - glI[p][v] * WC5(Clequ1I, v, r, s, t))
-                                +(gqR[s][v] * WC5(Clequ1R, p, r, v, t) - gqI[s][v] * WC5(Clequ1I, p, r, v, t))
-                                +(WC5(Clequ1R, p, v, s, t) * geR[v][r] - WC5(Clequ1I, p, v, s, t) * geI[v][r])
-                                +(WC5(Clequ1R, p, r, s, v) * guR[v][t] - WC5(Clequ1I, p, r, s, v) * guI[v][t])
-                                ; //RGE 2
-                        count ++;
-                        //Clequ1I
-                        f[c + count * NG * NG * NG * NG] +=
-                                + (glI[p][v] * WC5(Clequ1R, v, r, s, t) + glR[p][v] * WC5(Clequ1I, v, r, s, t))
-                                +(gqI[s][v] * WC5(Clequ1R, p, r, v, t) + gqR[s][v] * WC5(Clequ1I, p, r, v, t))
-                                +(WC5(Clequ1R, p, v, s, t) * geI[v][r] + WC5(Clequ1I, p, v, s, t) * geR[v][r])
-                                +(WC5(Clequ1R, p, r, s, v) * guI[v][t] + WC5(Clequ1I, p, r, s, v) * guR[v][t])
-                                ; //RGE 2
-                        count ++;
-                        //Clequ3R
-                        f[c + count * NG * NG * NG * NG] +=
-                                + (glR[p][v] * WC5(Clequ3R, v, r, s, t) - glI[p][v] * WC5(Clequ3I, v, r, s, t))
-                                +(gqR[s][v] * WC5(Clequ3R, p, r, v, t) - gqI[s][v] * WC5(Clequ3I, p, r, v, t))
-                                +(WC5(Clequ3R, p, v, s, t) * geR[v][r] - WC5(Clequ3I, p, v, s, t) * geI[v][r])
-                                +(WC5(Clequ3R, p, r, s, v) * guR[v][t] - WC5(Clequ3I, p, r, s, v) * guI[v][t])
-                                ; //RGE 2
-                        count ++;
-                        //Clequ1I
-                        f[c + count * NG * NG * NG * NG] +=
-                                + (glI[p][v] * WC5(Clequ3R, v, r, s, t) + glR[p][v] * WC5(Clequ3I, v, r, s, t))
-                                +(gqI[s][v] * WC5(Clequ3R, p, r, v, t) + gqR[s][v] * WC5(Clequ3I, p, r, v, t))
-                                +(WC5(Clequ3R, p, v, s, t) * geI[v][r] + WC5(Clequ3I, p, v, s, t) * geR[v][r])
-                                +(WC5(Clequ3R, p, r, s, v) * guI[v][t] + WC5(Clequ3I, p, r, s, v) * guR[v][t])
-                                ; //RGE 2
-                        count ++;
-                        //Entries with 2 summed indices
-                        for (w = 0; w < NG; w ++) {
-                            count = 0;
-                            //Cquqd1R
-                            f[c + count * NG * NG * NG * NG] += - (2. / NC2)*(
-                                    + (yudagR[v][r] * yddagR[p][w] - yudagI[v][r] * yddagI[p][w]) * WC7R(Cqd8R, s, v, w, t)
-                                    -(yudagI[v][r] * yddagR[p][w] + yudagR[v][r] * yddagI[p][w]) * WC7I(Cqd8I, s, v, w, t)
-                                    +(yddagR[v][t] * yudagR[s][w] - yddagI[v][t] * yudagI[s][w]) * WC7R(Cqu8R, p, v, w, r)
-                                    - (yddagI[v][t] * yudagR[s][w] + yddagR[v][t] * yudagI[s][w]) * WC7I(Cqu8I, p, v, w, r)
-                                    +(yddagR[p][w] * yudagR[s][v] - yddagI[p][w] * yudagI[s][v]) * WC7R(Cud8R, v, r, w, t)
-                                    - (yddagI[p][w] * yudagR[s][v] + yddagR[p][w] * yudagI[s][v]) * WC7I(Cud8I, v, r, w, t)
-                                    )
-
-                                    +(4. / NC)*(
-                                    + (yddagR[w][t] * yudagR[v][r] - yddagI[w][t] * yudagI[v][r]) * WC6R(Cqq1R, s, v, p, w)
-                                    -(yddagI[w][t] * yudagR[v][r] + yddagR[w][t] * yudagI[v][r]) * WC6I(Cqq1I, s, v, p, w)
-                                    +(yddagR[v][t] * yudagR[w][r] - yddagI[v][t] * yudagI[w][r]) * WC6R(Cqq1R, p, v, s, w)
-                                    -(yddagI[v][t] * yudagR[w][r] + yddagR[v][t] * yudagI[w][r]) * WC6I(Cqq1I, p, v, s, w)
-                                    - 3. * ((yddagR[w][t] * yudagR[v][r] - yddagI[w][t] * yudagI[v][r]) * WC6R(Cqq3R, s, v, p, w)
-                                    -(yddagI[w][t] * yudagR[v][r] + yddagR[w][t] * yudagI[v][r]) * WC6I(Cqq3I, s, v, p, w))
-                                    - 3. * ((yddagR[v][t] * yudagR[w][r] - yddagI[v][t] * yudagI[w][r]) * WC6R(Cqq3R, p, v, s, w)
-                                    -(yddagI[v][t] * yudagR[w][r] + yddagR[v][t] * yudagI[w][r]) * WC6I(Cqq3I, p, v, s, w))
-                                    )
-
-                                    +(4. / NC)*(
-                                    + (yddagR[p][w] * yudagR[v][r] - yddagI[p][w] * yudagI[v][r]) * WC7R(Cqd1R, s, v, w, t)
-                                    -(yddagI[p][w] * yudagR[v][r] + yddagR[p][w] * yudagI[v][r]) * WC7I(Cqd1I, s, v, w, t)
-                                    +(yddagR[v][t] * yudagR[s][w] - yddagI[v][t] * yudagI[s][w]) * WC7R(Cqu1R, p, v, w, r)
-                                    -(yddagI[v][t] * yudagR[s][w] + yddagR[v][t] * yudagI[s][w]) * WC7I(Cqu1I, p, v, w, r)
-                                    +(yddagR[p][w] * yudagR[s][v] - yddagI[p][w] * yudagI[s][v]) * WC7R(Cud1R, v, r, w, t)
-                                    -(yddagI[p][w] * yudagR[s][v] + yddagR[p][w] * yudagI[s][v]) * WC7I(Cud1I, v, r, w, t)
-                                    )
-
-                                    - 4. * (
-                                    + (yddagR[w][t] * yudagR[v][r] - yddagI[w][t] * yudagI[v][r]) * WC6R(Cqq1R, p, v, s, w)
-                                    -(yddagI[w][t] * yudagR[v][r] + yddagR[w][t] * yudagI[v][r]) * WC6I(Cqq1I, p, v, s, w)
-                                    +(yddagR[v][t] * yudagR[w][r] - yddagI[v][t] * yudagI[w][r]) * WC6R(Cqq1R, s, v, p, w)
-                                    -(yddagI[v][t] * yudagR[w][r] + yddagR[v][t] * yudagI[w][r]) * WC6I(Cqq1I, s, v, p, w)
-                                    )
-
-                                    + 12. * (
-                                    + (yddagR[w][t] * yudagR[v][r] - yddagI[w][t] * yudagI[v][r]) * WC6R(Cqq3R, p, v, s, w)
-                                    -(yddagI[w][t] * yudagR[v][r] + yddagR[w][t] * yudagI[v][r]) * WC6I(Cqq3I, p, v, s, w)
-                                    +(yddagR[v][t] * yudagR[w][r] - yddagI[v][t] * yudagI[w][r]) * WC6R(Cqq3R, s, v, p, w)
-                                    -(yddagI[v][t] * yudagR[w][r] + yddagR[v][t] * yudagI[w][r]) * WC6I(Cqq3I, s, v, p, w)
-                                    )
-
-                                    + 2. * (
-                                    + (yddagR[p][w] * yudagR[v][r] - yddagI[p][w] * yudagI[v][r]) * WC7R(Cqd8R, s, v, w, t)
-                                    - (yddagI[p][w] * yudagR[v][r] + yddagR[p][w] * yudagI[v][r]) * WC7I(Cqd8I, s, v, w, t)
-                                    +(yddagR[v][t] * yudagR[s][w] - yddagI[v][t] * yudagI[s][w]) * WC7R(Cqu8R, p, v, w, r)
-                                    - (yddagI[v][t] * yudagR[s][w] + yddagR[v][t] * yudagI[s][w]) * WC7I(Cqu8I, p, v, w, r)
-                                    +(yddagR[p][w] * yudagR[s][v] - yddagI[p][w] * yudagI[s][v]) * WC7R(Cud8R, v, r, w, t)
-                                    - (yddagI[p][w] * yudagR[s][v] + yddagR[p][w] * yudagI[s][v]) * WC7I(Cud8I, v, r, w, t)
-                                    )
-                                    - 4. * (
-                                    + (yddagR[s][w] * yudagR[p][v] - yddagI[s][w] * yudagI[p][v]) * WC7R(Cud1R, v, r, w, t)
-                                    -(yddagI[s][w] * yudagR[p][v] + yddagR[s][w] * yudagI[p][v]) * WC7I(Cud1I, v, r, w, t)
-                                    )
-                                    ; //RGE 2
-                            count ++;
-                            //Cquqd1I
-                            f[c + count * NG * NG * NG * NG] += - (2. / NC2)*(
-                                    + (yudagR[v][r] * yddagR[p][w] - yudagI[v][r] * yddagI[p][w]) * WC7I(Cqd8I, s, v, w, t)
-                                    +(yudagI[v][r] * yddagR[p][w] + yudagR[v][r] * yddagI[p][w]) * WC7R(Cqd8R, s, v, w, t)
-                                    +(yddagR[v][t] * yudagR[s][w] - yddagI[v][t] * yudagI[s][w]) * WC7I(Cqu8I, p, v, w, r)
-                                    + (yddagI[v][t] * yudagR[s][w] + yddagR[v][t] * yudagI[s][w]) * WC7R(Cqu8R, p, v, w, r)
-                                    +(yddagR[p][w] * yudagR[s][v] - yddagI[p][w] * yudagI[s][v]) * WC7I(Cud8I, v, r, w, t)
-                                    + (yddagI[p][w] * yudagR[s][v] + yddagR[p][w] * yudagI[s][v]) * WC7R(Cud8R, v, r, w, t)
-                                    )
-
-                                    +(4. / NC)*(
-                                    + (yddagR[w][t] * yudagR[v][r] - yddagI[w][t] * yudagI[v][r]) * WC6I(Cqq1I, s, v, p, w)
-                                    +(yddagI[w][t] * yudagR[v][r] + yddagR[w][t] * yudagI[v][r]) * WC6R(Cqq1R, s, v, p, w)
-                                    +(yddagR[v][t] * yudagR[w][r] - yddagI[v][t] * yudagI[w][r]) * WC6I(Cqq1I, p, v, s, w)
-                                    +(yddagI[v][t] * yudagR[w][r] + yddagR[v][t] * yudagI[w][r]) * WC6R(Cqq1R, p, v, s, w)
-                                    - 3. * ((yddagR[w][t] * yudagR[v][r] - yddagI[w][t] * yudagI[v][r]) * WC6I(Cqq3I, s, v, p, w)
-                                    +(yddagI[w][t] * yudagR[v][r] + yddagR[w][t] * yudagI[v][r]) * WC6R(Cqq3R, s, v, p, w))
-                                    - 3. * ((yddagR[v][t] * yudagR[w][r] - yddagI[v][t] * yudagI[w][r]) * WC6I(Cqq3I, p, v, s, w)
-                                    +(yddagI[v][t] * yudagR[w][r] + yddagR[v][t] * yudagI[w][r]) * WC6R(Cqq3R, p, v, s, w))
-                                    )
-
-                                    +(4. / NC)*(
-                                    + (yddagR[p][w] * yudagR[v][r] - yddagI[p][w] * yudagI[v][r]) * WC7I(Cqd1I, s, v, w, t)
-                                    +(yddagI[p][w] * yudagR[v][r] + yddagR[p][w] * yudagI[v][r]) * WC7R(Cqd1R, s, v, w, t)
-                                    +(yddagR[v][t] * yudagR[s][w] - yddagI[v][t] * yudagI[s][w]) * WC7I(Cqu1I, p, v, w, r)
-                                    +(yddagI[v][t] * yudagR[s][w] + yddagR[v][t] * yudagI[s][w]) * WC7R(Cqu1R, p, v, w, r)
-                                    +(yddagR[p][w] * yudagR[s][v] - yddagI[p][w] * yudagI[s][v]) * WC7I(Cud1I, v, r, w, t)
-                                    +(yddagI[p][w] * yudagR[s][v] + yddagR[p][w] * yudagI[s][v]) * WC7R(Cud1R, v, r, w, t)
-                                    )
-
-                                    - 4. * (
-                                    + (yddagR[w][t] * yudagR[v][r] - yddagI[w][t] * yudagI[v][r]) * WC6I(Cqq1I, p, v, s, w)
-                                    +(yddagI[w][t] * yudagR[v][r] + yddagR[w][t] * yudagI[v][r]) * WC6R(Cqq1R, p, v, s, w)
-                                    +(yddagR[v][t] * yudagR[w][r] - yddagI[v][t] * yudagI[w][r]) * WC6I(Cqq1I, s, v, p, w)
-                                    +(yddagI[v][t] * yudagR[w][r] + yddagR[v][t] * yudagI[w][r]) * WC6R(Cqq1R, s, v, p, w)
-                                    )
-
-                                    + 12. * (
-                                    + (yddagR[w][t] * yudagR[v][r] - yddagI[w][t] * yudagI[v][r]) * WC6I(Cqq3I, p, v, s, w)
-                                    +(yddagI[w][t] * yudagR[v][r] + yddagR[w][t] * yudagI[v][r]) * WC6R(Cqq3R, p, v, s, w)
-                                    +(yddagR[v][t] * yudagR[w][r] - yddagI[v][t] * yudagI[w][r]) * WC6I(Cqq3I, s, v, p, w)
-                                    +(yddagI[v][t] * yudagR[w][r] + yddagR[v][t] * yudagI[w][r]) * WC6R(Cqq3R, s, v, p, w)
-                                    )
-
-                                    + 2. * (
-                                    + (yddagR[p][w] * yudagR[v][r] - yddagI[p][w] * yudagI[v][r]) * WC7I(Cqd8I, s, v, w, t)
-                                    + (yddagI[p][w] * yudagR[v][r] + yddagR[p][w] * yudagI[v][r]) * WC7R(Cqd8R, s, v, w, t)
-                                    +(yddagR[v][t] * yudagR[s][w] - yddagI[v][t] * yudagI[s][w]) * WC7I(Cqu8I, p, v, w, r)
-                                    +(yddagI[v][t] * yudagR[s][w] + yddagR[v][t] * yudagI[s][w]) * WC7R(Cqu8R, p, v, w, r)
-                                    +(yddagR[p][w] * yudagR[s][v] - yddagI[p][w] * yudagI[s][v]) * WC7I(Cud8I, v, r, w, t)
-                                    + (yddagI[p][w] * yudagR[s][v] + yddagR[p][w] * yudagI[s][v]) * WC7R(Cud8R, v, r, w, t)
-                                    )
-
-                                    - 4. * (
-                                    + (yddagR[s][w] * yudagR[p][v] - yddagI[s][w] * yudagI[p][v]) * WC7I(Cud1I, v, r, w, t)
-                                    +(yddagI[s][w] * yudagR[p][v] + yddagR[s][w] * yudagI[p][v]) * WC7R(Cud1R, v, r, w, t)
-                                    )
-                                    ; //RGE 2
-                            count ++;
-                            //Cquqd8R
-                            f[c + count * NG * NG * NG * NG] += - (4. / NC) * (
-                                    + (yddagR[p][w] * yudagR[v][r] - yddagI[p][w] * yudagI[v][r]) * WC7R(Cqd8R, s, v, w, t)
-                                    -(yddagI[p][w] * yudagR[v][r] + yddagR[p][w] * yudagI[v][r]) * WC7I(Cqd8I, s, v, w, t)
-                                    +(yddagR[v][t] * yudagR[s][w] - yddagI[v][t] * yudagI[s][w]) * WC7R(Cqu8R, p, v, w, r)
-                                    -(yddagI[v][t] * yudagR[s][w] + yddagR[v][t] * yudagI[s][w]) * WC7I(Cqu8I, p, v, w, r)
-                                    +(yddagR[p][w] * yudagR[s][v] - yddagI[p][w] * yudagI[s][v]) * WC7R(Cud8R, v, r, w, t)
-                                    -(yddagI[p][w] * yudagR[s][v] + yddagR[p][w] * yudagI[s][v]) * WC7I(Cud8I, v, r, w, t)
-                                    )
-
-                                    + 8. * (
-                                    + (yddagR[w][t] * yudagR[v][r] - yddagI[w][t] * yudagI[v][r]) * WC6R(Cqq1R, s, v, p, w)
-                                    -(yddagI[w][t] * yudagR[v][r] + yddagR[w][t] * yudagI[v][r]) * WC6I(Cqq1I, s, v, p, w)
-                                    +(yddagR[v][t] * yudagR[w][r] - yddagI[v][t] * yudagI[w][r]) * WC6R(Cqq1R, p, v, s, w)
-                                    -(yddagI[v][t] * yudagR[w][r] + yddagR[v][t] * yudagI[w][r]) * WC6I(Cqq1I, p, v, s, w)
-                                    )
-
-                                    - 24. * (
-                                    + (yddagR[w][t] * yudagR[v][r] - yddagI[w][t] * yudagI[v][r]) * WC6R(Cqq3R, s, v, p, w)
-                                    -(yddagI[w][t] * yudagR[v][r] + yddagR[w][t] * yudagI[v][r]) * WC6I(Cqq3I, s, v, p, w)
-                                    +(yddagR[v][t] * yudagR[w][r] - yddagI[v][t] * yudagI[w][r]) * WC6R(Cqq3R, p, v, s, w)
-                                    -(yddagI[v][t] * yudagR[w][r] + yddagR[v][t] * yudagI[w][r]) * WC6I(Cqq3I, p, v, s, w)
-                                    )
-
-                                    + 8. * (
-                                    + (yddagR[p][w] * yudagR[v][r] - yddagI[p][w] * yudagI[v][r]) * WC7R(Cqd1R, s, v, w, t)
-                                    -(yddagI[p][w] * yudagR[v][r] + yddagR[p][w] * yudagI[v][r]) * WC7I(Cqd1I, s, v, w, t)
-                                    +(yddagR[v][t] * yudagR[s][w] - yddagI[v][t] * yudagI[s][w]) * WC7R(Cqu1R, p, v, w, r)
-                                    -(yddagI[v][t] * yudagR[s][w] + yddagR[v][t] * yudagI[s][w]) * WC7I(Cqu1I, p, v, w, r)
-                                    +(yddagR[p][w] * yudagR[s][v] - yddagI[p][w] * yudagI[s][v]) * WC7R(Cud1R, v, r, w, t)
-                                    -(yddagI[p][w] * yudagR[s][v] + yddagR[p][w] * yudagI[s][v]) * WC7I(Cud1I, v, r, w, t)
-                                    )
-
-                                    - 4. * (
-                                    + (yddagR[s][w] * yudagR[p][v] - yddagI[s][w] * yudagI[p][v]) * WC7R(Cud8R, v, r, w, t)
-                                    -(yddagI[s][w] * yudagR[p][v] + yddagR[s][w] * yudagI[p][v]) * WC7I(Cud8I, v, r, w, t)
-                                    )
-                                    ; //RGE 2
-                            count ++;
-                            //Cquqd8I
-                            f[c + count * NG * NG * NG * NG] += - (4. / NC) * (
-                                    + (yddagR[p][w] * yudagR[v][r] - yddagI[p][w] * yudagI[v][r]) * WC7I(Cqd8I, s, v, w, t)
-                                    +(yddagI[p][w] * yudagR[v][r] + yddagR[p][w] * yudagI[v][r]) * WC7R(Cqd8R, s, v, w, t)
-                                    +(yddagR[v][t] * yudagR[s][w] - yddagI[v][t] * yudagI[s][w]) * WC7I(Cqu8I, p, v, w, r)
-                                    +(yddagI[v][t] * yudagR[s][w] + yddagR[v][t] * yudagI[s][w]) * WC7R(Cqu8R, p, v, w, r)
-                                    +(yddagR[p][w] * yudagR[s][v] - yddagI[p][w] * yudagI[s][v]) * WC7I(Cud8I, v, r, w, t)
-                                    +(yddagI[p][w] * yudagR[s][v] + yddagR[p][w] * yudagI[s][v]) * WC7R(Cud8R, v, r, w, t)
-                                    )
-
-                                    + 8. * (
-                                    + (yddagR[w][t] * yudagR[v][r] - yddagI[w][t] * yudagI[v][r]) * WC6I(Cqq1I, s, v, p, w)
-                                    +(yddagI[w][t] * yudagR[v][r] + yddagR[w][t] * yudagI[v][r]) * WC6R(Cqq1R, s, v, p, w)
-                                    +(yddagR[v][t] * yudagR[w][r] - yddagI[v][t] * yudagI[w][r]) * WC6I(Cqq1I, p, v, s, w)
-                                    +(yddagI[v][t] * yudagR[w][r] + yddagR[v][t] * yudagI[w][r]) * WC6R(Cqq1R, p, v, s, w)
-                                    )
-
-                                    - 24. * (
-                                    + (yddagR[w][t] * yudagR[v][r] - yddagI[w][t] * yudagI[v][r]) * WC6I(Cqq3I, s, v, p, w)
-                                    +(yddagI[w][t] * yudagR[v][r] + yddagR[w][t] * yudagI[v][r]) * WC6R(Cqq3R, s, v, p, w)
-                                    +(yddagR[v][t] * yudagR[w][r] - yddagI[v][t] * yudagI[w][r]) * WC6I(Cqq3I, p, v, s, w)
-                                    +(yddagI[v][t] * yudagR[w][r] + yddagR[v][t] * yudagI[w][r]) * WC6R(Cqq3R, p, v, s, w)
-                                    )
-
-                                    + 8. * (
-                                    + (yddagR[p][w] * yudagR[v][r] - yddagI[p][w] * yudagI[v][r]) * WC7I(Cqd1I, s, v, w, t)
-                                    +(yddagI[p][w] * yudagR[v][r] + yddagR[p][w] * yudagI[v][r]) * WC7R(Cqd1R, s, v, w, t)
-                                    +(yddagR[v][t] * yudagR[s][w] - yddagI[v][t] * yudagI[s][w]) * WC7I(Cqu1I, p, v, w, r)
-                                    +(yddagI[v][t] * yudagR[s][w] + yddagR[v][t] * yudagI[s][w]) * WC7R(Cqu1R, p, v, w, r)
-                                    +(yddagR[p][w] * yudagR[s][v] - yddagI[p][w] * yudagI[s][v]) * WC7I(Cud1I, v, r, w, t)
-                                    +(yddagI[p][w] * yudagR[s][v] + yddagR[p][w] * yudagI[s][v]) * WC7R(Cud1R, v, r, w, t)
-                                    )
-
-                                    - 4. * (
-                                    + (yddagR[s][w] * yudagR[p][v] - yddagI[s][w] * yudagI[p][v]) * WC7I(Cud8I, v, r, w, t)
-                                    +(yddagI[s][w] * yudagR[p][v] + yddagR[s][w] * yudagI[p][v]) * WC7R(Cud8R, v, r, w, t)
-                                    )
-                                    ; //RGE 2
-                            count ++;
-                            //Clequ1R
-                            f[c + count * NG * NG * NG * NG] += 2. * (
-                                    + (yddagR[s][v] * yudagR[w][t] - yddagI[s][v] * yudagI[w][t]) * WC5(CledqR, p, r, v, w)
-                                    -(yddagI[s][v] * yudagR[w][t] + yddagR[s][v] * yudagI[w][t]) * WC5(CledqI, p, r, v, w)
-                                    )
-
-                                    + 2. * (
-                                    + (yedagR[p][v] * yudagR[s][w] - yedagI[p][v] * yudagI[s][w]) * WC7R(CeuR, v, r, w, t)
-                                    -(yedagI[p][v] * yudagR[s][w] + yedagR[p][v] * yudagI[s][w]) * WC7I(CeuI, v, r, w, t)
-                                    )
-
-                                    + 2. * (
-                                    + (yedagR[v][r] * yudagR[w][t] - yedagI[v][r] * yudagI[w][t]) * WC7R(Clq1R, p, v, s, w)
-                                    -(yedagI[v][r] * yudagR[w][t] + yedagR[v][r] * yudagI[w][t]) * WC7I(Clq1I, p, v, s, w)
-                                    )
-
-                                    - 6. * (
-                                    + (yedagR[v][r] * yudagR[w][t] - yedagI[v][r] * yudagI[w][t]) * WC7R(Clq3R, p, v, s, w)
-                                    -(yedagI[v][r] * yudagR[w][t] + yedagR[v][r] * yudagI[w][t]) * WC7I(Clq3I, p, v, s, w)
-                                    )
-
-                                    - 2. * (
-                                    + (yedagR[v][r] * yudagR[s][w] - yedagI[v][r] * yudagI[s][w]) * WC7R(CluR, p, v, w, t)
-                                    -(yedagI[v][r] * yudagR[s][w] + yedagR[v][r] * yudagI[s][w]) * WC7I(CluI, p, v, w, t)
-                                    )
-
-                                    - 2. * (
-                                    + (yedagR[p][w] * yudagR[v][t] - yedagI[p][w] * yudagI[v][t]) * WC7R(CqeR, s, v, w, r)
-                                    -(yedagI[p][w] * yudagR[v][t] + yedagR[p][w] * yudagI[v][t]) * WC7I(CqeI, s, v, w, r)
-                                    )
-                                    ; //RGE 2
-                            count ++;
-                            //Clequ1I
-                            f[c + count * NG * NG * NG * NG] += 2. * (
-                                    + (yddagR[s][v] * yudagR[w][t] - yddagI[s][v] * yudagI[w][t]) * WC5(CledqI, p, r, v, w)
-                                    +(yddagI[s][v] * yudagR[w][t] + yddagR[s][v] * yudagI[w][t]) * WC5(CledqR, p, r, v, w)
-                                    )
-
-                                    + 2. * (
-                                    + (yedagR[p][v] * yudagR[s][w] - yedagI[p][v] * yudagI[s][w]) * WC7I(CeuI, v, r, w, t)
-                                    +(yedagI[p][v] * yudagR[s][w] + yedagR[p][v] * yudagI[s][w]) * WC7R(CeuR, v, r, w, t)
-                                    )
-
-                                    + 2. * (
-                                    + (yedagR[v][r] * yudagR[w][t] - yedagI[v][r] * yudagI[w][t]) * WC7I(Clq1I, p, v, s, w)
-                                    +(yedagI[v][r] * yudagR[w][t] + yedagR[v][r] * yudagI[w][t]) * WC7R(Clq1R, p, v, s, w)
-                                    )
-
-                                    - 6. * (
-                                    + (yedagR[v][r] * yudagR[w][t] - yedagI[v][r] * yudagI[w][t]) * WC7I(Clq3I, p, v, s, w)
-                                    +(yedagI[v][r] * yudagR[w][t] + yedagR[v][r] * yudagI[w][t]) * WC7R(Clq3R, p, v, s, w)
-                                    )
-
-                                    - 2. * (
-                                    + (yedagR[v][r] * yudagR[s][w] - yedagI[v][r] * yudagI[s][w]) * WC7I(CluI, p, v, w, t)
-                                    +(yedagI[v][r] * yudagR[s][w] + yedagR[v][r] * yudagI[s][w]) * WC7R(CluR, p, v, w, t)
-                                    )
-
-                                    - 2. * (
-                                    + (yedagR[p][w] * yudagR[v][t] - yedagI[p][w] * yudagI[v][t]) * WC7I(CqeI, s, v, w, r)
-                                    +(yedagI[p][w] * yudagR[v][t] + yedagR[p][w] * yudagI[v][t]) * WC7R(CqeR, s, v, w, r)
-                                    )
-                                    ; //RGE 2	
-                            count ++;
-                            //Clequ3R
-                            f[c + count * NG * NG * NG * NG] += - 0.5 * (
-                                    + (yudagR[s][w] * yedagR[p][v] - yudagI[s][w] * yedagI[p][v]) * WC7R(CeuR, v, r, w, t)
-                                    -(yudagI[s][w] * yedagR[p][v] + yudagR[s][w] * yedagI[p][v]) * WC7I(CeuI, v, r, w, t)
-                                    )
-                                    - 0.5 * (
-                                    + (yedagR[v][r] * yudagR[w][t] - yedagI[v][r] * yudagI[w][t]) * WC7R(Clq1R, p, v, s, w)
-                                    -(yedagI[v][r] * yudagR[w][t] + yedagR[v][r] * yudagI[w][t]) * WC7I(Clq1I, p, v, s, w)
-                                    )
-                                    + 1.5 * (
-                                    + (yedagR[v][r] * yudagR[w][t] - yedagI[v][r] * yudagI[w][t]) * WC7R(Clq3R, p, v, s, w)
-                                    -(yedagI[v][r] * yudagR[w][t] + yedagR[v][r] * yudagI[w][t]) * WC7I(Clq3I, p, v, s, w)
-                                    )
-                                    - 0.5 * (
-                                    + (yedagR[v][r] * yudagR[s][w] - yedagI[v][r] * yudagI[s][w]) * WC7R(CluR, p, v, w, t)
-                                    -(yedagI[v][r] * yudagR[s][w] + yedagR[v][r] * yudagI[s][w]) * WC7I(CluI, p, v, w, t)
-                                    )
-                                    - 0.5 * (
-                                    + (yedagR[p][w] * yudagR[v][t] - yedagI[p][w] * yudagI[v][t]) * WC7R(CqeR, s, v, w, r)
-                                    -(yedagI[p][w] * yudagR[v][t] + yedagR[p][w] * yudagI[v][t]) * WC7I(CqeI, s, v, w, r)
-                                    )
-                                    ; //RGE 2
-                            count ++;
-                            //Clequ3I
-                            f[c + count * NG * NG * NG * NG] += - 0.5 * (
-                                    + (yudagR[s][w] * yedagR[p][v] - yudagI[s][w] * yedagI[p][v]) * WC7I(CeuI, v, r, w, t)
-                                    +(yudagI[s][w] * yedagR[p][v] + yudagR[s][w] * yedagI[p][v]) * WC7R(CeuR, v, r, w, t)
-                                    )
-                                    - 0.5 * (
-                                    + (yedagR[v][r] * yudagR[w][t] - yedagI[v][r] * yudagI[w][t]) * WC7I(Clq1I, p, v, s, w)
-                                    +(yedagI[v][r] * yudagR[w][t] + yedagR[v][r] * yudagI[w][t]) * WC7R(Clq1R, p, v, s, w)
-                                    )
-                                    + 1.5 * (
-                                    + (yedagR[v][r] * yudagR[w][t] - yedagI[v][r] * yudagI[w][t]) * WC7I(Clq3I, p, v, s, w)
-                                    +(yedagI[v][r] * yudagR[w][t] + yedagR[v][r] * yudagI[w][t]) * WC7R(Clq3R, p, v, s, w)
-                                    )
-                                    - 0.5 * (
-                                    + (yedagR[v][r] * yudagR[s][w] - yedagI[v][r] * yudagI[s][w]) * WC7I(CluI, p, v, w, t)
-                                    +(yedagI[v][r] * yudagR[s][w] + yedagR[v][r] * yudagI[s][w]) * WC7R(CluR, p, v, w, t)
-                                    )
-                                    - 0.5 * (
-                                    + (yedagR[p][w] * yudagR[v][t] - yedagI[p][w] * yudagI[v][t]) * WC7I(CqeI, s, v, w, r)
-                                    +(yedagI[p][w] * yudagR[v][t] + yedagR[p][w] * yudagI[v][t]) * WC7R(CqeR, s, v, w, r)
-                                    )
-                                    ; //RGE 2
-                            count ++;
-                        }
-                    }
-
-                    for (count = 0; count < N8_LRLR * 2; count ++) {
-                        f[c + count * NG * NG * NG * NG] *= loop_factor;
-                    }
-                    c ++;
-                }
-            }
-        }
-    }
-    c += NG * NG * NG * NG * (2 * N8_LRLR - 1);
-
-
-    //INDICES CHECK
-    {
-
-        //In fact decommenting this piece sets all the entries of the ADM to 0
-        //so one should verify that all the initial condition
-        //stay the same under the evolution.
-        //If this happen, the switch from different structures 
-        //in main (complex numbers, matrices etc) to an array of doubles
-        //has been correctly managed  
-        /*
-                        for (i = 0; i < dim; i++) {
-                                f[i]=0.;
-                        }
-         */
-    }
-
-
-
+    const bool SMEFTinSMbeta = *(bool *)params;
+    beta1loop::Work &w = beta1loop::work();
+    w.setSM(y);
+    w.setC(y);
+    w.betaSM(f);
+    if (SMEFTinSMbeta) w.betaSM_dim6(f);
+    w.betaC(f);
+    const double loop_factor = 1. / (16. * M_PI * M_PI);
+    for (int i = 0; i < NX; i++) f[i] *= loop_factor;
     return GSL_SUCCESS;
 }
