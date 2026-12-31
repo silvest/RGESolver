@@ -1125,7 +1125,7 @@ void RGESolver::Evolve(std::string method, double muI, double muF)
     {
       double beta[dim] = {0.};
       double Log_muF_over_muI = log(muF / muI);
-      /*int status = */ func(10., x, beta, &SMEFTinSMbeta);
+      /*int status = */ sys.function(10., x, beta, sys.params);
       for (int i = 0; i < dim; i++)
       {
         x[i] += beta[i] * Log_muF_over_muI;
@@ -1157,7 +1157,7 @@ void RGESolver::EvolveSMEFTOnly(double muI, double muF)
     // v3 included the one-loop fixes but could still use interchanged CKM defaults.
     const std::string cacheTag = basisAtLambda + "_v4";
     const std::string filename = "evolution_matrix_" + std::to_string(muI) + "_"
-                               + std::to_string(muF) + "_" + cacheTag + ".dat";
+                               + std::to_string(muF) + "_" + cacheTag + LoopTag() + ".dat";
     std::ifstream is(filename, std::ios::binary);
     if (is.is_open())
     {

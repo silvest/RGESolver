@@ -250,7 +250,7 @@ endif(DEBUG_MODE)
 file(GLOB srcs "${CMAKE_CURRENT_SOURCE_DIR}/gslpp/src/*.cpp")
 file(GLOB headers "${CMAKE_CURRENT_SOURCE_DIR}/gslpp/src/*.h")
 add_library(gslpp OBJECT ${srcs} )
-add_library(RGESolver $<TARGET_OBJECTS:gslpp>  "${CMAKE_CURRENT_SOURCE_DIR}/Solver/src/RGESolver.cpp" )
+add_library(RGESolver $<TARGET_OBJECTS:gslpp>  "${CMAKE_CURRENT_SOURCE_DIR}/Solver/src/RGESolver.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/Solver/src/TwoLoop.cpp" )
 target_include_directories(RGESolver PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/gslpp/src/)
 target_compile_features(gslpp PUBLIC "cxx_std_${my_cxx_standard}")
 target_compile_features(RGESolver PUBLIC "cxx_std_${my_cxx_standard}")
@@ -262,7 +262,7 @@ target_compile_features(RGESolver PUBLIC "cxx_std_${my_cxx_standard}")
 
 #add_library(RGESolver STATIC $<TARGET_OBJECTS:gslpp> $<TARGET_OBJECTS:Solver>)
 
-set_target_properties(RGESolver PROPERTIES PUBLIC_HEADER "${CMAKE_CURRENT_SOURCE_DIR}/Solver/src/RGESolver.h;${headers}")
+set_target_properties(RGESolver PROPERTIES PUBLIC_HEADER "${CMAKE_CURRENT_SOURCE_DIR}/Solver/src/RGESolver.h;${CMAKE_CURRENT_SOURCE_DIR}/Solver/src/RGESolverOrders.h;${headers}")
 
 ######### make install ############### 
 
