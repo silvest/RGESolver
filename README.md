@@ -125,6 +125,16 @@ solution of the QCD running of a scalar current, and the one-loop matching with 
 `tools/TwoLoop_NDR/regenerate.sh` checks that the one- and two-loop beta functions are reproduced from the
 ancillary file of the reference (Python 3, about half a minute).
 
+`tools/OneLoopPolynomials/compare.sh` is an optional and stronger version of `OneLoopReference`, useful after a change in the
+flavour contractions. It compares the generated and the handwritten one-loop beta functions as polynomials with exact
+fractions in the 2558 parameters, coefficient by coefficient, with `SMEFTinSMbeta` = false and true. It needs Python 3 and a
+C++17 compiler, not an installed `RGESolver`, and takes about 15 seconds:
+
+```sh
+tools/OneLoopPolynomials/compare.sh                 # all the beta functions
+tools/OneLoopPolynomials/compare.sh "Re CuH_33"     # also prints the two versions of this one
+```
+
 ## Uninstall
 
 The user can uninstall the library typing in a terminal session in the `build` directory:

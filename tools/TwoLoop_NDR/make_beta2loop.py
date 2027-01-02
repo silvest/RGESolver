@@ -8,6 +8,10 @@ CLS={}; ORDER=[]
 for names,c in (("g2 g1 g3 lambda mh2",0),("Yu Yd Ye",1),("CG CGtilde CW CWtilde CH CHbox CHD CHG CHB CHW CHWB CHGtilde CHBtilde CHWtilde CHWtildeB",0),("CuH CdH CeH CeW CeB CuG CuW CuB CdG CdW CdB",1),("CHl1 CHl3 CHe CHq1 CHq3 CHu CHd",2),("CHud",1),("Cll Cqq1 Cqq3",6),("Clq1 Clq3",7),("Cee",8),("Cuu Cdd",6),("Ceu Ced Cud1 Cud8 Cle Clu Cld Cqe Cqu1 Cqu8 Cqd1 Cqd8",7),("Cledq Cquqd1 Cquqd8 Clequ1 Clequ3",5)):
     for x in names.split(): CLS[x]=c; ORDER.append(x)
 RK={0:0,1:2,2:2,5:4,6:4,7:4,8:4}
+# func and beta2 do not set f to zero first, so that every output needs a beta function
+def complete(missing,where):
+    if missing: sys.exit('%s not written, beta functions missing in %s: %s'%(A_.o,where,', '.join(missing)))
+INPUT=load('warsaw'); complete([n for n in ORDER if A_.loop not in INPUT.get(n,{})],'warsaw.json.gz')
 ten,mats,nums=build(A_.loop)
 isSM=lambda n:n in ('g1','g2','g3','lambda','mh2','Yu','Yd','Ye')
 Z=('',0); IDX='prst'
@@ -139,15 +143,24 @@ def function(name,body,V,comment=''):
     s='\n'.join(body); loc=[x for x in ('Mat a','Mat m') if re.search(r'\b%s\b'%x[-1],re.sub(r'\bf\b','',s))]
     if loc: o.append('    '+'; '.join(loc)+';')
     FUN.append('\n'.join(o+body+['}']))
+def has_terms(n,sm):
+    """does the input have terms for this function? SM beta functions: part without coefficients (sm) or with them"""
+    return any(not isSM(n) or (A.order(t)==0)==sm for t in INPUT[n][A_.loop])
+ZERO=[]
+def nothing(n,sm,add):
+    """beta function without formulas: an explicit zero if the input has no terms for it, otherwise None"""
+    if add or has_terms(n,sm): return None
+    ZERO.append(n); ro=RK[CLS[n]]; x='b' if ro==4 else 'a'
+    function('beta_'+n,['    f[layout().C[i%s].comp[0].re] = 0.;'%n] if ro==0 else ['    Ten b;']*(ro==4)+['    zero(%s);'%x,'    store(f, i%s, %s);'%(n,x)],set()); return 'beta_'+n
 def beta(n,sm=False,add=False):
     V=set(); out=[]; ro=RK[CLS[n]]; ind='    '; nm='beta_'+n+('_dim6' if add else '')
     if ro==0:
         it=[(s,p) for s,p in nums[n].items() if (s==('S',))==sm or not isSM(n)]
-        if not it: return None
+        if not it: return nothing(n,sm,add)
         r,_=numsum(it,V); out.append('    f[layout().C[i%s].comp[0].re] %s= 2.*(%s);'%(n,'+' if add else '',negfix(r)))
     elif ro==2:
         t=(n,None,None)
-        if (t,sm) not in zs and (sm or t not in mt): return None
+        if (t,sm) not in zs and (sm or t not in mt): return nothing(n,sm,add)
         matrix(out,ind,t,'a',V,sm); out.append('    store(f, i%s, a%s);'%(n,', true' if add else ''))
     else:
         perms=defaultdict(list)
@@ -156,6 +169,7 @@ def beta(n,sm=False,add=False):
         for t in sorted(set(k for k in list(mt)+[q[0] for q in zs]) ,key=repr):
             if t[0]==n and t[1]:
                 x0,x1,i,j=t[1]; rev=x0!=0; perms[(i,j,x0,x1) if rev else (x0,x1,i,j)].append(('O',t,rev))
+        if not perms: return nothing(n,sm,add)
         ident=(0,1,2,3); out.append('    Ten b;'); first=True; many=set(perms)-{ident}
         if many: out.append('    Ten s;')
         for e in sorted(perms,key=lambda e:(e!=ident,e)):
@@ -213,7 +227,7 @@ b+=['    transpose(%s, %s);'%(n,v[1]) for n,v in MEM_M.items() if v[0]=='T']
 b+=['    %s = full%s(%s%s);'%(n,'1' if not w[0] else 'T'*w[1],s,', '+w[0] if w[0] else '') for n,(s,w) in MEM_N.items()]+prodM+prodT+['}']
 o.append('\n'.join(b)); o+=FUN
 o.append('void betaSM(double *f)\n{\n'+'\n'.join('    %s(f);'%c for c in call_sm if c)+'\n}\nvoid betaSM_dim6(double *f)\n{\n'+'\n'.join('    %s(f);'%c for c in call_6 if c)+'\n}\nvoid betaC(double *f)\n{\n'+'\n'.join('    %s(f);'%c for c in call if c)+'\n}\n};\n')
-zeroed=[n for n in SMn if 'beta_'+n not in call_sm]; assert not zeroed or True
+complete([n for n in ORDER if 'beta_'+n not in call_sm+call]+[n+' (dimension-6 terms)' for n in SMn if has_terms(n,False) and 'beta_'+n+'_dim6' not in call_6],'the formulas')
 end='''
 // ----------------------------------------------------------------
 static Work &work() { static thread_local std::vector<Work> w(1); return w[0]; }           // one per thread
@@ -263,4 +277,4 @@ head='''// BetaFunction.cpp: one-loop beta functions of the SMEFT in the Warsaw 
 h=open(HERE+'/tools.h.in').read().replace('@HEAD@',head).replace('@FACTOR@','16 pi^2' if ONE else '(16 pi^2)^2').replace('@NAMESPACE@','beta1loop' if ONE else 'beta2loop_NDR').replace('@FILE@',FILE)
 h=h.replace('@CLASSES@',''.join(str(CLS[n]) for n in ORDER)).replace('@ENUM@',', '.join('i'+n for n in ORDER))
 s=h+'// ---------------------------------------------------------------- the beta functions\n'+'\n'.join(o)+end
-open(A_.o,'w').write(s); print('%s: %d bytes, %d lines; tensor products %s, matrix products %s; missing: %s'%(A_.o,len(s),s.count('\n'),BT.info,BM.info,zeroed))
+open(A_.o,'w').write(s); print('%s: %d bytes, %d lines; tensor products %s, matrix products %s; %d beta functions, equal to zero: %s'%(A_.o,len(s),s.count('\n'),BT.info,BM.info,len(ORDER),', '.join(ZERO) or 'none'))

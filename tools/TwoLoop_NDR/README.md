@@ -12,6 +12,9 @@ tools/TwoLoop_NDR/regenerate.sh -w [SMEFT_Beta_Functions.m]   # writes the C++ f
 They need only Python 3 (standard library), and take about half a minute. `KEEP=<folder>` also keeps the
 beta functions in the Warsaw basis: `warsaw.json.gz` for programs and `warsaw.txt.gz` for reading (`zless`).
 
+`make_beta2loop.py` stops, with the names, if the beta function of an SM parameter or of a coefficient is missing in
+`warsaw.json.gz` or in the formulas. One without terms in `warsaw.json.gz` is written as an explicit zero, and its name is printed (now there are none).
+
 ## Source
 
 | | |
@@ -45,7 +48,7 @@ d x / d ln(mu) = beta1/(16 pi^2) + beta2/(16 pi^2)^2, linear in the dimension-6 
 
 **One loop.** beta1 is read from the same file and translated in the same way. It is equal, up to rounding, to the formulas of
 arXiv:1308.2627, 1310.4838 and 1312.2014 written by hand, with symbols for NC and the hypercharges, in `tests/BetaFunctionReference.cpp`
-(the previous `BetaFunction.cpp`); `tests/OneLoopReference.cpp` compares the two versions. The choices of scheme and the open questions below are only about beta2. To change a formula, change the scripts and not the C++ files.
+(the previous `BetaFunction.cpp`); `tests/OneLoopReference.cpp` compares the two versions with numbers, and `tools/OneLoopPolynomials` coefficient by coefficient. The choices of scheme and the open questions below are only about beta2. To change a formula, change the scripts and not the C++ files.
 
 ## Conventions
 
