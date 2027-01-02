@@ -1,4 +1,4 @@
-"""terms of the two-loop beta functions, sorted by the way they are contracted, and choice of the products that are computed only once"""
+"""terms of the beta functions, sorted by the way they are contracted, and choice of the products that are computed only once"""
 from reduction import *
 import random
 def ori(w):

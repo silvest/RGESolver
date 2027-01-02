@@ -1,12 +1,17 @@
-"""warsaw.json.gz -> BetaFunction2Loop_NDR.cpp: two-loop beta functions as explicit C++ formulas"""
+"""warsaw.json.gz -> BetaFunction2Loop_NDR.cpp or, with --loop 1, BetaFunction.cpp: beta functions as explicit C++ formulas"""
 import os,sys,argparse,re
-ap=argparse.ArgumentParser(); ap.add_argument('-o',default='BetaFunction2Loop_NDR.cpp'); ap.add_argument('--loop',type=int,default=2); ap.add_argument('--rounds',type=int,default=150); ap.add_argument('--seed',type=int,default=0); A_=ap.parse_args()
+ap=argparse.ArgumentParser(); ap.add_argument('-o'); ap.add_argument('--loop',type=int,choices=(1,2),default=2); ap.add_argument('--rounds',type=int,default=150); ap.add_argument('--seed',type=int,default=0); A_=ap.parse_args()
+ONE=A_.loop==1; FILE='BetaFunction' if ONE else 'BetaFunction2Loop_NDR'; A_.o=A_.o or FILE+'.cpp'
 from shared_products import *
 HERE=os.path.dirname(os.path.abspath(__file__))
 CLS={}; ORDER=[]
 for names,c in (("g2 g1 g3 lambda mh2",0),("Yu Yd Ye",1),("CG CGtilde CW CWtilde CH CHbox CHD CHG CHB CHW CHWB CHGtilde CHBtilde CHWtilde CHWtildeB",0),("CuH CdH CeH CeW CeB CuG CuW CuB CdG CdW CdB",1),("CHl1 CHl3 CHe CHq1 CHq3 CHu CHd",2),("CHud",1),("Cll Cqq1 Cqq3",6),("Clq1 Clq3",7),("Cee",8),("Cuu Cdd",6),("Ceu Ced Cud1 Cud8 Cle Clu Cld Cqe Cqu1 Cqu8 Cqd1 Cqd8",7),("Cledq Cquqd1 Cquqd8 Clequ1 Clequ3",5)):
     for x in names.split(): CLS[x]=c; ORDER.append(x)
 RK={0:0,1:2,2:2,5:4,6:4,7:4,8:4}
+# func and beta2 do not set f to zero first, so that every output needs a beta function
+def complete(missing,where):
+    if missing: sys.exit('%s not written, beta functions missing in %s: %s'%(A_.o,where,', '.join(missing)))
+INPUT=load('warsaw'); complete([n for n in ORDER if A_.loop not in INPUT.get(n,{})],'warsaw.json.gz')
 ten,mats,nums=build(A_.loop)
 isSM=lambda n:n in ('g1','g2','g3','lambda','mh2','Yu','Yd','Ye')
 Z=('',0); IDX='prst'
@@ -138,15 +143,24 @@ def function(name,body,V,comment=''):
     s='\n'.join(body); loc=[x for x in ('Mat a','Mat m') if re.search(r'\b%s\b'%x[-1],re.sub(r'\bf\b','',s))]
     if loc: o.append('    '+'; '.join(loc)+';')
     FUN.append('\n'.join(o+body+['}']))
+def has_terms(n,sm):
+    """does the input have terms for this function? SM beta functions: part without coefficients (sm) or with them"""
+    return any(not isSM(n) or (A.order(t)==0)==sm for t in INPUT[n][A_.loop])
+ZERO=[]
+def nothing(n,sm,add):
+    """beta function without formulas: an explicit zero if the input has no terms for it, otherwise None"""
+    if add or has_terms(n,sm): return None
+    ZERO.append(n); ro=RK[CLS[n]]; x='b' if ro==4 else 'a'
+    function('beta_'+n,['    f[layout().C[i%s].comp[0].re] = 0.;'%n] if ro==0 else ['    Ten b;']*(ro==4)+['    zero(%s);'%x,'    store(f, i%s, %s);'%(n,x)],set()); return 'beta_'+n
 def beta(n,sm=False,add=False):
     V=set(); out=[]; ro=RK[CLS[n]]; ind='    '; nm='beta_'+n+('_dim6' if add else '')
     if ro==0:
         it=[(s,p) for s,p in nums[n].items() if (s==('S',))==sm or not isSM(n)]
-        if not it: return None
+        if not it: return nothing(n,sm,add)
         r,_=numsum(it,V); out.append('    f[layout().C[i%s].comp[0].re] %s= 2.*(%s);'%(n,'+' if add else '',negfix(r)))
     elif ro==2:
         t=(n,None,None)
-        if (t,sm) not in zs and (sm or t not in mt): return None
+        if (t,sm) not in zs and (sm or t not in mt): return nothing(n,sm,add)
         matrix(out,ind,t,'a',V,sm); out.append('    store(f, i%s, a%s);'%(n,', true' if add else ''))
     else:
         perms=defaultdict(list)
@@ -155,6 +169,7 @@ def beta(n,sm=False,add=False):
         for t in sorted(set(k for k in list(mt)+[q[0] for q in zs]) ,key=repr):
             if t[0]==n and t[1]:
                 x0,x1,i,j=t[1]; rev=x0!=0; perms[(i,j,x0,x1) if rev else (x0,x1,i,j)].append(('O',t,rev))
+        if not perms: return nothing(n,sm,add)
         ident=(0,1,2,3); out.append('    Ten b;'); first=True; many=set(perms)-{ident}
         if many: out.append('    Ten s;')
         for e in sorted(perms,key=lambda e:(e!=ident,e)):
@@ -188,7 +203,7 @@ pw=set();
 for f in FUN:
     m=re.search(r'const double (.*);',f)
     if m: pw|={x.split(' = ')[0] for x in m.group(1).split(', ')}
-powers=sorted(v for v in pw if re.match(r'(g1|g2|g3|lambda|mh2|xdip|pdfY)(_\d+)?$',v)); base=['g1','g2','g3','lambda','mh2','xdip','pdfY']; c0=sorted(v for v in pw if v[0]=='C'); trs=sorted(TRW,key=lambda w:(len(w),w))
+powers=sorted(v for v in pw if re.match(r'(g1|g2|g3|lambda|mh2|xdip|pdfY)(_\d+)?$',v)); base=['g1','g2','g3','lambda','mh2']+['xdip','pdfY']*(not ONE); c0=sorted(v for v in pw if v[0]=='C'); trs=sorted(TRW,key=lambda w:(len(w),w))
 P=base+[p for p in powers if p not in base]
 wrap=lambda xs,ind,sep=', ':(',\n'+ind).join(sep.join(xs[i:i+12]) for i in range(0,len(xs),12))
 o[-1]+=wrap(P+['tr_'+w for w in trs]+c0,'        ')+'; } c;'
@@ -196,7 +211,7 @@ o.append('    Mat one, '+wrap(sorted('uUdDeE')+long_+[w+'_T' for w in sorted(WT)
 c2=[k for k in USED if RK[CLS[k[0]]]==2]; c4=[k for k in USED if RK[CLS[k[0]]]==4]; key=lambda k:(ORDER.index(k[0]),k[1])
 o.append('    Mat '+wrap([k[0]+'_c'*k[1] for k in sorted(c2,key=key)]+list(MEM_M)+list(MEM_X),'        ')+';')
 o.append('    Ten '+wrap([k[0]+'_c'*k[1] for k in sorted(c4,key=key)]+list(MEM_T),'        ')+';'); o.append('    Num '+wrap(list(MEM_N),'        ')+';\n')
-b=['void setSM(const double *y, double xdip, double pdfY)                                       // couplings, products of Yukawa matrices and traces','{','    c.g2 = y[0]; c.g1 = y[1]; c.g3 = y[2]; c.lambda = y[3]; c.mh2 = y[4]; c.xdip = xdip; c.pdfY = pdfY;']
+b=['void setSM(const double *y%s //'%(')'.ljust(65) if ONE else ', double xdip, double pdfY)'.ljust(65))+' couplings, products of Yukawa matrices and traces','{','    c.g2 = y[0]; c.g1 = y[1]; c.g3 = y[2]; c.lambda = y[3]; c.mh2 = y[4];'+' c.xdip = xdip; c.pdfY = pdfY;'*(not ONE)]
 for p in powers:
     if '_' in p: v,q=p.split('_'); q=int(q); b.append('    c.%s = %s;'%(p,'*'.join(['c.'+v]*q)))
 b.append('    zero(one); one.v[0] = one.v[8] = one.v[16] = 1.;')
@@ -212,7 +227,7 @@ b+=['    transpose(%s, %s);'%(n,v[1]) for n,v in MEM_M.items() if v[0]=='T']
 b+=['    %s = full%s(%s%s);'%(n,'1' if not w[0] else 'T'*w[1],s,', '+w[0] if w[0] else '') for n,(s,w) in MEM_N.items()]+prodM+prodT+['}']
 o.append('\n'.join(b)); o+=FUN
 o.append('void betaSM(double *f)\n{\n'+'\n'.join('    %s(f);'%c for c in call_sm if c)+'\n}\nvoid betaSM_dim6(double *f)\n{\n'+'\n'.join('    %s(f);'%c for c in call_6 if c)+'\n}\nvoid betaC(double *f)\n{\n'+'\n'.join('    %s(f);'%c for c in call if c)+'\n}\n};\n')
-zeroed=[n for n in SMn if 'beta_'+n not in call_sm]; assert not zeroed or True
+complete([n for n in ORDER if 'beta_'+n not in call_sm+call]+[n+' (dimension-6 terms)' for n in SMn if has_terms(n,False) and 'beta_'+n+'_dim6' not in call_6],'the formulas')
 end='''
 // ----------------------------------------------------------------
 static Work &work() { static thread_local std::vector<Work> w(1); return w[0]; }           // one per thread
@@ -227,6 +242,39 @@ void beta2SM(const double *y, double *f, double pdfY) { Work &w = work(); w.setS
 
 }
 '''
-h=open(HERE+'/tools.h.in').read().replace('@CLASSES@',''.join(str(CLS[n]) for n in ORDER)).replace('@ENUM@',', '.join('i'+n for n in ORDER))
+if ONE: end='''
+// ----------------------------------------------------------------
+static Work &work() { static thread_local std::vector<Work> w(1); return w[0]; }           // one per thread
+
+} // namespace beta1loop
+
+int RGESolver::func(double logmu, const double y[], double f[], void* params)
+{
+    //the parameter SMEFTinSMbeta governs the inclusion of SMEFT effects in the running of SM parameters.
+    const bool SMEFTinSMbeta = *(bool *)params;
+    beta1loop::Work &w = beta1loop::work();
+    w.setSM(y);
+    w.setC(y);
+    w.betaSM(f);
+    if (SMEFTinSMbeta) w.betaSM_dim6(f);
+    w.betaC(f);
+    const double loop_factor = 1. / (16. * M_PI * M_PI);
+    for (int i = 0; i < NX; i++) f[i] *= loop_factor;
+    return GSL_SUCCESS;
+}
+'''
+head='''// BetaFunction.cpp: one-loop beta functions of the SMEFT in the Warsaw basis (RGESolver::func).
+// Source: arXiv:2601.19974 (Born, Fuentes-Martin, Thomsen), translated to the Warsaw basis and to the conventions of RGESolver.
+// Equal to the formulas of 1308.2627, 1310.4838 and 1312.2014, written by hand in tests/BetaFunctionReference.cpp; tests/OneLoopReference.cpp compares them.
+// Numbers instead of symbols, as in the source: NC = 3, Yh = 1/2, Yq = 1/6, Yu = 2/3, Yd = -1/3, Yl = -1/2, Ye = -1; for example (Yq + Yu) g1 = 5/6 g1.
+// Written by tools/TwoLoop_NDR/regenerate.sh from the ancillary file of version 2. Do not edit the formulas by hand.
+// The sums are sum_a C[.. a ..] M[a, r] or, with x after the name of the matrix M, sum_a M[r, a] C[.. a ..]. In C_tr231, M = 1.
+''' if ONE else '''// BetaFunction2Loop_NDR.cpp: two-loop beta functions of the SMEFT in the Warsaw basis, conventions and array layout of RGESolver::func.
+// Source: arXiv:2601.19974 (Born, Fuentes-Martin, Thomsen), translated to the Warsaw basis and to the conventions of RGESolver.
+// Written by tools/TwoLoop_NDR/regenerate.sh from the ancillary file of version 2. Do not edit the formulas by hand.
+// The scheme choices and the open questions about the source are in tools/TwoLoop_NDR/README.md.
+'''
+h=open(HERE+'/tools.h.in').read().replace('@HEAD@',head).replace('@FACTOR@','16 pi^2' if ONE else '(16 pi^2)^2').replace('@NAMESPACE@','beta1loop' if ONE else 'beta2loop_NDR').replace('@FILE@',FILE)
+h=h.replace('@CLASSES@',''.join(str(CLS[n]) for n in ORDER)).replace('@ENUM@',', '.join('i'+n for n in ORDER))
 s=h+'// ---------------------------------------------------------------- the beta functions\n'+'\n'.join(o)+end
-open(A_.o,'w').write(s); print('%s: %d bytes, %d lines; tensor products %s, matrix products %s; missing: %s'%(A_.o,len(s),s.count('\n'),BT.info,BM.info,zeroed))
+open(A_.o,'w').write(s); print('%s: %d bytes, %d lines; tensor products %s, matrix products %s; %d beta functions, equal to zero: %s'%(A_.o,len(s),s.count('\n'),BT.info,BM.info,len(ORDER),', '.join(ZERO) or 'none'))

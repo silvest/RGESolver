@@ -78,7 +78,7 @@ These points are open questions for the authors of the reference. The coefficien
 * **Reading point.** `s_dip = +1` (default) in `SetNDRParameters` selects the sign of the dipole terms of Eq. (A.10) opposite to the printed one, because of the covariant derivative D = d + i g A; `-1` selects the printed one. Without effect if `xi_rp = 1` (default).
 * **Matching.** It has not been verified that the one-loop matching of public tools such as Matchete is in the same scheme (evanescent operators and reading point).
 
-`tools/TwoLoop_NDR` has the scripts that write the two-loop beta functions from the ancillary file of the reference, and describes the translation to the Warsaw basis.
+`tools/TwoLoop_NDR` has the scripts that write the one- and two-loop beta functions from the ancillary file of the reference, and describes the translation to the Warsaw basis.
 
 ### SMEFT evolution matrices
 
@@ -100,16 +100,21 @@ After installation, run these checks from the repository root with
 ```sh
 testdir=$(mktemp -d)
 c++ -std=c++17 tests/OneLoopTerms.cpp $(rgesolver-config --cflags --libs) -o "$testdir/check-terms"
+c++ -std=c++17 -O2 tests/OneLoopReference.cpp $(rgesolver-config --cflags --libs) -o "$testdir/check-reference"
 c++ -std=c++17 tests/EvolutionCache.cpp $(rgesolver-config --cflags --libs) -o "$testdir/check-cache"
 c++ -std=c++17 tests/TwoLoop.cpp $(rgesolver-config --cflags --libs) -o "$testdir/check-two-loops"
 "$testdir/check-terms"
+"$testdir/check-reference"
 "$testdir/check-two-loops"
 mkdir "$testdir/cache"
 (cd "$testdir/cache" && ../check-cache)
 ```
 
 `OneLoopTerms` checks the default CKM matrix at construction and after `Reset()`,
-then isolates six one-loop contributions with complex inputs. `EvolutionCache`
+then isolates six one-loop contributions with complex inputs. `OneLoopReference` compares
+the generated one-loop beta functions (`Solver/src/BetaFunction.cpp`) with the ones written by hand from
+arXiv:1308.2627, 1310.4838 and 1312.2014, with symbols for the hypercharges and the number of colours
+(`tests/BetaFunctionReference.cpp`, which is not part of the library). `EvolutionCache`
 uses an empty directory to check versioning and basis changes with synthetic matrices.
 `TwoLoop` compares two-loop terms with known results (gauge couplings, and the QCD
 running of scalar and tensor currents, the terms of the reading point), and the evolution with
@@ -117,8 +122,18 @@ reference numbers; the one-loop ones are those of the version before the two-loo
 It also checks `RGESolverOrders`: the two definitions of the two-loop order against the analytic
 solution of the QCD running of a scalar current, and the one-loop matching with changes before and after an evolution.
 
-`tools/TwoLoop_NDR/regenerate.sh` checks that the two-loop beta functions are reproduced from the
+`tools/TwoLoop_NDR/regenerate.sh` checks that the one- and two-loop beta functions are reproduced from the
 ancillary file of the reference (Python 3, about half a minute).
+
+`tools/OneLoopPolynomials/compare.sh` is an optional and stronger version of `OneLoopReference`, useful after a change in the
+flavour contractions. It compares the generated and the handwritten one-loop beta functions as polynomials with exact
+fractions in the 2558 parameters, coefficient by coefficient, with `SMEFTinSMbeta` = false and true. It needs Python 3 and a
+C++17 compiler, not an installed `RGESolver`, and takes about 15 seconds:
+
+```sh
+tools/OneLoopPolynomials/compare.sh                 # all the beta functions
+tools/OneLoopPolynomials/compare.sh "Re CuH_33"     # also prints the two versions of this one
+```
 
 ## Uninstall
 
